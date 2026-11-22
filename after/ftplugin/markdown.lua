@@ -15,6 +15,32 @@ local function file_contains(path, str)
   return false
 end
 
+-- Detect Ubuntu/Debian via /etc/os-release
+local function is_debian_like()
+  local f = io.open '/etc/os-release'
+  if not f then return false end
+  local content = f:read '*a'
+  f:close()
+  return content:find 'UBUNTU' or content:find 'DEBIAN'
+end
+
+-- Write puppeteer config once (--no-sandbox only on Ubuntu/Debian)
+local mmdc_puppeteer_cfg = nil
+local function ensure_mmdc_cfg()
+  if mmdc_puppeteer_cfg then return mmdc_puppeteer_cfg end
+  if not is_debian_like() then return nil end
+  local dir = vim.fn.stdpath 'cache' .. '/mmdc'
+  vim.fn.mkdir(dir, 'p')
+  local path = dir .. '/puppeteer.json'
+  local f = io.open(path, 'r')
+  if f then f:close(); mmdc_puppeteer_cfg = path; return path end
+  f = assert(io.open(path, 'w'))
+  f:write '{"args":["--no-sandbox"]}'
+  f:close()
+  mmdc_puppeteer_cfg = path
+  return path
+end
+
 -- Switch with :MarkdownConverter makurust|comrak (or vim.g.markdown_converter)
 -- makurust: `cargo install --locked --git https://github.com/fromgodd/makurust makurust` (writes <input>.html itself)
 -- comrak:   `cargo binstall comrak` (bare fragment, so we prepend CSS to cap image width)
@@ -93,7 +119,8 @@ local function start_mermaid_cli(opts)
   local input = vim.fs.normalize(opts.input)
   local output = vim.fs.normalize(opts.output)
 
-  vim.fn.jobstart({ 'mmdc', '-i', input, '-o', output }, {
+  local cfg = ensure_mmdc_cfg()
+  vim.fn.jobstart({ 'mmdc', '-i', input, '-o', output, '-p', cfg }, {
     on_exit = function(_, code)
       if code == 0 then
         vim.notify('mmdc: ' .. output, vim.log.levels.INFO)
