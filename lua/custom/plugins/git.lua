@@ -117,6 +117,37 @@ do
   vim.keymap.set('n', '<leader>gP', '<cmd>Neogit pull<cr>', { desc = '[g]it [p]ull' })
   vim.keymap.set('n', '<leader>gp', '<cmd>Neogit push<cr>', { desc = '[g]it [P]ush' })
   vim.keymap.set('n', '<leader>gc', '<cmd>Neogit commit<cr>', { desc = '[g]it [c]ommit' })
+
+  -- gB: open the commit under cursor (or the header commit) in the browser via az devops
+  local function open_commit(sha)
+    vim.system({ 'git', 'rev-parse', '--verify', sha .. '^{commit}' }, { text = true }, function(r)
+      local full = vim.trim(r.stdout or '')
+      if r.code ~= 0 or full == '' then return vim.schedule(function() vim.notify('git rev-parse failed for ' .. sha, vim.log.levels.ERROR) end) end
+      vim.system({ 'git', 'remote', 'get-url', 'origin' }, { text = true }, function(o1)
+        local origin = vim.trim(o1.stdout or '')
+        local repo = (origin:match '([^/]+)$' or ''):gsub('%.git$', '')
+        vim.system({ 'az', 'repos', 'show', '--repository', repo, '--query', 'webUrl', '-o', 'tsv' }, { text = true }, function(o2)
+          vim.schedule(function()
+            local base = vim.trim(o2.stdout or '')
+            if o2.code ~= 0 or base == '' then return vim.notify('az repos show failed: ' .. vim.trim(o2.stderr or ''), vim.log.levels.ERROR) end
+            vim.ui.open(base .. '/commit/' .. full)
+          end)
+        end)
+      end)
+    end)
+  end
+
+  vim.api.nvim_create_autocmd('FileType', {
+    pattern = 'Neogit*',
+    callback = function(ev)
+      vim.keymap.set('n', 'gB', function()
+        local sha = vim.fn.matchstr(vim.api.nvim_get_current_line(), '\\<[0-9a-f]\\{7,40}\\>')
+        if sha == '' then sha = vim.fn.matchstr(vim.fn.getline(1), '[0-9a-f]\\{7,40}') end
+        if sha == '' then return vim.notify('No commit hash found', vim.log.levels.WARN) end
+        open_commit(sha)
+      end, { buffer = ev.buf, desc = 'Open commit in browser' })
+    end,
+  })
 end
 -- fugitive (kept for easy switch back)
 -- do
