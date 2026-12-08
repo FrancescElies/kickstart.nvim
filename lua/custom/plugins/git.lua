@@ -100,7 +100,7 @@ do
       map('n', '<leader>hr', gitsigns.reset_hunk, { desc = '[r]eset' })
       map('n', '<leader>hS', gitsigns.stage_buffer, { desc = '[S]tage buffer' })
       map('n', '<leader>hs', gitsigns.stage_hunk, { desc = '[s]tage' })
-      map('n', '<leader>hu', gitsigns.stage_hunk, { desc = '[u]ndo stage' })
+      map('n', '<leader>hu', gitsigns.undo_stage_hunk, { desc = '[u]ndo stage' })
       map('n', '<leader>hw', gitsigns.toggle_word_diff, { desc = 'toggle [w]ord diff' })
 
       -- [h]unk as a vim text object
@@ -167,6 +167,35 @@ do
       vim.keymap.set('n', '<localleader>f', '<cmd>Git push --force-with-lease<cr>', opts)
       vim.keymap.set('n', '<localleader>P', '<cmd>Git pull --rebase<cr>', opts)
       vim.keymap.set('n', '<localleader>t', ':Git push -u origin ', opts)
+    end,
+  })
+  -- gB: open the commit under cursor (or the header commit) in the browser via az devops
+  local function open_commit(sha)
+    vim.system({ 'git', 'rev-parse', '--verify', sha .. '^{commit}' }, { text = true }, function(r)
+      local full = vim.trim(r.stdout or '')
+      if r.code ~= 0 or full == '' then return vim.schedule(function() vim.notify('git rev-parse failed for ' .. sha, vim.log.levels.ERROR) end) end
+      vim.system({ 'git', 'remote', 'get-url', 'origin' }, { text = true }, function(o1)
+        local origin = vim.trim(o1.stdout or '')
+        local repo = (origin:match '([^/]+)$' or ''):gsub('%.git$', '')
+        vim.system({ 'az', 'repos', 'show', '--repository', repo, '--query', 'webUrl', '-o', 'tsv' }, { text = true }, function(o2)
+          vim.schedule(function()
+            local base = vim.trim(o2.stdout or '')
+            if o2.code ~= 0 or base == '' then return vim.notify('az repos show failed: ' .. vim.trim(o2.stderr or ''), vim.log.levels.ERROR) end
+            vim.ui.open(base .. '/commit/' .. full)
+          end)
+        end)
+      end)
+    end)
+  end
+  vim.api.nvim_create_autocmd('FileType', {
+    pattern = 'fugitive',
+    callback = function(ev)
+      vim.keymap.set('n', 'gB', function()
+        local sha = vim.fn.matchstr(vim.api.nvim_get_current_line(), '\\<[0-9a-f]\\{7,40}\\>')
+        if sha == '' then sha = vim.fn.matchstr(vim.fn.getline(1), '[0-9a-f]\\{7,40}') end
+        if sha == '' then return vim.notify('No commit hash found', vim.log.levels.WARN) end
+        open_commit(sha)
+      end, { buffer = ev.buf, desc = 'Open commit in browser' })
     end,
   })
 end
