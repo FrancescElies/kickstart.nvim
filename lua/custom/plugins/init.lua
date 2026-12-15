@@ -82,6 +82,10 @@ if vim.env.SSH_CONNECTION then
   }
 end
 
+-- Shared nvim server (`nvim --headless --listen ...`, attached via --remote-ui): yank through OSC 52
+-- so the attached terminals set their own clipboards instead of the host's.
+if vim.tbl_contains(vim.v.argv, '--headless') then vim.g.clipboard = 'osc52' end
+
 vim.opt.diffopt:append 'algorithm:patience' -- better for readable diffs (especially for reordered blocks)
 vim.opt.diffopt:append 'indent-heuristic' -- improves diffs when indentation changes
 vim.opt.diffopt:append 'inline:word' -- word-level inline diff highlight
