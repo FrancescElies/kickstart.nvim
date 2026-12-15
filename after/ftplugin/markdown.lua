@@ -85,13 +85,21 @@ if not vim.g.markdown_converter then
   vim.g.markdown_converter = converters[saved] and saved or 'comrak'
 end
 
+local build_dir = 'build'
 local opened = {}
+
+local function out_path(input, ext)
+  local dir = vim.fs.dirname(input)
+  local stem = vim.fs.basename(input):gsub('%.md$', '')
+  vim.fn.mkdir(dir .. '/' .. build_dir, 'p')
+  return dir .. '/' .. build_dir .. '/' .. stem .. '.' .. ext
+end
 
 local function start_converter(opts)
   local name = vim.g.markdown_converter
   local conv = converters[name]
   local input = vim.fs.normalize(opts.input)
-  local output = vim.fn.fnamemodify(input, ':r') .. '.html'
+  local output = out_path(input, 'html')
   local t0 = vim.uv.hrtime()
   vim.fn.jobstart(conv.cmd(input, output), {
     on_exit = function(_, code)
@@ -140,11 +148,7 @@ local md_to_html = function(opts)
   local input = opts.input or vim.fn.expand '%:p'
   vim.cmd 'write'
   if file_contains(input, 'mermaid') then
-    local dir = vim.fn.expand '%:p:h'
-    local stem = vim.fn.expand '%:t:r'
-    local ext = vim.fn.expand '%:e'
-    local output = dir .. '/' .. stem .. '-mmd.' .. ext
-
+    local output = out_path(input, 'svg')
     start_mermaid_cli { input = input, output = output }
   else
     start_converter { input = input }
