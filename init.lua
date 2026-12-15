@@ -930,6 +930,8 @@ do
       xml = { 'xmlformatter' },
       sh = { 'shfmt' },
       lua = { 'stylua' },
+      -- nushell: not in the mason registry, install with `cargo install nufmt`
+      nu = { 'nufmt' },
       -- Conform can also run multiple formatters sequentially
       go = { 'goimports', 'gofmt' },
       -- You can also customize some of the format options for the filetype
