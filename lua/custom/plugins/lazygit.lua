@@ -50,7 +50,7 @@ local function open()
   vim.cmd 'startinsert'
 end
 
-vim.keymap.set('n', '<leader>gg', open, { desc = '[g]it lazygit' })
+vim.keymap.set('n', '<leader>gs', open, { desc = '[g]it lazygit' })
 vim.api.nvim_create_user_command('Lazygit', open, { desc = 'Open lazygit in a float' })
 
 -- hide the float's own statusline artifacts
