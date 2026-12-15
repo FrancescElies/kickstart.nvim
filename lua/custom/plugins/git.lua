@@ -103,7 +103,7 @@ do
   }
 end
 
--- fugitive: `:Git` style commands; lazygit lives in lua/custom/plugins/lazygit.lua (<leader>gg)
+-- fugitive: `:Git` style commands; lazygit lives in lua/custom/plugins/lazygit.lua (<leader>gs)
 do
   vim.pack.add { fn.gh 'tpope/vim-fugitive' }
   vim.keymap.set('n', '<leader>gi', '<cmd>Git<cr>', { desc = '[gi]t fugitive ' })

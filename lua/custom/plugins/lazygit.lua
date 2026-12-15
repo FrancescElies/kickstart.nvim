@@ -1,66 +1,156 @@
 -- lazygit in a floating terminal; fugitive stays available for `:Git` style work
-local fn = require 'custom.fn'
-
 if vim.fn.executable 'lazygit' == 0 then return end
 
 local state = { buf = -1, win = -1 }
+local group = vim.api.nvim_create_augroup('custom-lazygit', { clear = true })
 
-local function git_root()
-  local out = vim.system({ 'git', 'rev-parse', '--show-toplevel' }, { text = true }):wait()
-  local root = out.code == 0 and vim.trim(out.stdout or '') or nil
-  return (root and root ~= '') and root or vim.fn.getcwd()
+--- Repo root + git dir for `dir` (works for worktrees/submodules, avoids -p guessing).
+---@param dir string
+---@return { root: string, gitdir: string }|nil
+local function repo_of(dir)
+  local out = vim.system({ 'git', '-C', dir, 'rev-parse', '--show-toplevel', '--absolute-git-dir' }, { text = true }):wait()
+  if out.code ~= 0 then return end
+  local lines = vim.split(vim.trim(out.stdout or ''), '\n')
+  local root, gitdir = lines[1], lines[2]
+  if root == nil or root == '' or gitdir == nil or gitdir == '' then return end
+  return { root = root, gitdir = gitdir }
 end
 
-local function open()
-  if vim.api.nvim_win_is_valid(state.win) and vim.api.nvim_buf_is_valid(state.buf) then
-    vim.api.nvim_set_current_win(state.win)
+--- Open the repo of the current buffer (so lazygit works from any subdir/other repo).
+local function target_dir()
+  if vim.bo.buftype == '' then
+    local name = vim.api.nvim_buf_get_name(0)
+    if name ~= '' then return vim.fn.fnamemodify(name, ':h') end
+  end
+  return vim.fn.getcwd()
+end
+
+--- `e` inside lazygit must open the file in *this* nvim, not a nested one.
+--- lazygit >= 0.66 renamed `os.editCommand` to `os.edit`/`os.editAtLine`; we only
+--- override those two keys, so the user's config.yml stays in charge of the rest.
+local edit_config_path
+
+---@return string? path to the generated override config, nil when unsupported
+local function edit_config()
+  if edit_config_path ~= nil then return edit_config_path or nil end
+  edit_config_path = false
+  local sock = vim.env.NVIM
+  if sock == nil or sock == '' then return end
+  local usage = vim.system({ 'lazygit', '--help' }, { text = true }):wait()
+  local help = (usage.stdout or '') .. (usage.stderr or '') -- lazygit prints usage on stderr
+  if not help:find('%-%-override%-config%-file') then return end
+
+  local function yaml(s) return "'" .. s:gsub("'", "''") .. "'" end
+  -- <C-\><C-n> leaves terminal-mode, `wincmd p` leaves the float, then edit
+  local jump = [[nvim --server "$NVIM" --remote-send '<C-\><C-n>:silent! wincmd p<CR>:edit%s{{filename}}<CR>']]
+  local path = vim.fn.stdpath 'cache' .. '/lazygit-nvim.yml'
+  vim.fn.writefile({
+    'os:',
+    '  edit: ' .. yaml(jump:format ' '),
+    '  editAtLine: ' .. yaml(jump:format ' +{{line}} '),
+  }, path)
+  edit_config_path = path
+  return path
+end
+
+--- Commit/rebase edits need a *blocking* editor; only neovim-remote can wait.
+--- (vanilla `nvim --server` cannot: `--remote-wait` is unimplemented, E5600)
+local function editor_env()
+  if vim.fn.executable 'nvr' == 0 or vim.env.NVIM == nil then return end
+  local cmd = "nvr -cc split --remote-wait +'setlocal bufhidden=wipe'"
+  return { EDITOR = cmd, VISUAL = cmd, GIT_EDITOR = cmd, GIT_SEQUENCE_EDITOR = cmd }
+end
+
+local function float_config()
+  local width = math.floor(vim.o.columns * 0.9)
+  local height = math.floor(vim.o.lines * 0.85)
+  return {
+    relative = 'editor',
+    width = width,
+    height = height,
+    row = math.floor((vim.o.lines - height) / 2),
+    col = math.floor((vim.o.columns - width) / 2),
+    style = 'minimal',
+    border = 'rounded',
+  }
+end
+
+--- Hide the float but keep lazygit running (toggle back shows the same state).
+local function hide()
+  if vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
+  state.win = -1
+end
+
+local function destroy()
+  hide()
+  if vim.api.nvim_buf_is_valid(state.buf) then vim.api.nvim_buf_delete(state.buf, { force = true }) end
+  state.buf = -1
+end
+
+local function on_exit()
+  destroy()
+  -- lazygit may have checked out/discarded/amended files behind our buffers
+  vim.cmd 'silent! checktime'
+  vim.cmd 'redraw!'
+  local ok, gitsigns = pcall(require, 'gitsigns')
+  if ok and type(gitsigns.refresh) == 'function' then pcall(gitsigns.refresh) end
+end
+
+---@param dir string? directory to resolve the repo from (defaults to current buffer's)
+local function open(dir)
+  if vim.api.nvim_buf_is_valid(state.buf) then
+    if not vim.api.nvim_win_is_valid(state.win) then
+      state.win = vim.api.nvim_open_win(state.buf, true, float_config())
+    else
+      vim.api.nvim_set_current_win(state.win)
+    end
     vim.cmd 'startinsert'
     return
   end
 
-  local width = math.floor(vim.o.columns * 0.9)
-  local height = math.floor(vim.o.lines * 0.85)
-  local row = math.floor((vim.o.lines - height) / 2)
-  local col = math.floor((vim.o.columns - width) / 2)
+  local repo = repo_of(dir or target_dir())
+  if not repo then
+    vim.notify('lazygit: not a git repository', vim.log.levels.WARN)
+    return
+  end
 
   state.buf = vim.api.nvim_create_buf(false, true)
-  state.win = vim.api.nvim_open_win(state.buf, true, {
-    relative = 'editor',
-    width = width,
-    height = height,
-    row = row,
-    col = col,
-    style = 'minimal',
-    border = 'rounded',
-  })
+  state.win = vim.api.nvim_open_win(state.buf, true, float_config())
+  vim.bo[state.buf].filetype = 'lazygit'
+  vim.bo[state.buf].bufhidden = 'hide' -- keep the terminal alive when toggled off
+  vim.bo[state.buf].swapfile = false
 
-  vim.fn.jobstart({ 'lazygit' }, {
+  -- only normal-mode maps: a `t`-mode `q` would block typing `q` in lazygit prompts
+  for _, lhs in ipairs { 'q', '<Esc>' } do
+    vim.keymap.set('n', lhs, hide, { buffer = state.buf, desc = 'Hide lazygit' })
+  end
+
+  local cmd = { 'lazygit', '-w', repo.root, '-g', repo.gitdir }
+  local config = edit_config()
+  if config then vim.list_extend(cmd, { '--override-config-file', config }) end
+
+  vim.fn.jobstart(cmd, {
     term = true,
-    cwd = git_root(),
-    on_exit = function()
-      vim.schedule(function()
-        if vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
-        state.buf, state.win = -1, -1
-      end)
-    end,
+    cwd = repo.root,
+    env = editor_env(),
+    on_exit = function() vim.schedule(on_exit) end,
   })
 
-  vim.keymap.set('t', 'q', function() vim.api.nvim_win_close(state.win, true) end, { buffer = state.buf, desc = 'Close lazygit' })
-  vim.keymap.set('t', '<Esc>', function() vim.api.nvim_win_close(state.win, true) end, { buffer = state.buf, desc = 'Close lazygit' })
   vim.cmd 'startinsert'
 end
 
-vim.keymap.set('n', '<leader>gs', open, { desc = '[g]it lazygit' })
-vim.api.nvim_create_user_command('Lazygit', open, { desc = 'Open lazygit in a float' })
+local function toggle()
+  if vim.api.nvim_win_is_valid(state.win) then hide() else open() end
+end
 
--- hide the float's own statusline artifacts
-vim.api.nvim_create_autocmd('FileType', {
-  pattern = 'lazygit',
-  callback = function(ev)
-    vim.bo[ev.buf].buflisted = false
-    vim.keymap.set('n', '<Esc>', function()
-      local win = vim.api.nvim_get_current_win()
-      if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end
-    end, { buffer = ev.buf, desc = 'Close lazygit' })
+vim.api.nvim_create_autocmd('VimResized', {
+  group = group,
+  callback = function()
+    if vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_set_config(state.win, float_config()) end
   end,
 })
+
+vim.keymap.set('n', '<leader>gs', toggle, { desc = '[g]it lazygit toggle' })
+vim.api.nvim_create_user_command('Lazygit', function(cmd)
+  open(cmd.args ~= '' and vim.fn.expand(cmd.args) or nil)
+end, { nargs = '?', complete = 'dir', desc = 'Open lazygit in a float' })
