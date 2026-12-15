@@ -48,18 +48,10 @@ vim.api.nvim_create_user_command('SnipList', list_snips, {})
 
 vim.o.wrap = false
 vim.o.showbreak = '+++ '
-
 vim.o.swapfile = false
-
-vim.o.inccommand = 'split'
-
 vim.o.linebreak = true -- don't break words when wrapping
-
--- Don't have `o` add a comment
-vim.opt.formatoptions:remove 'o'
-
--- Add a border to all floating windows (hover docs, signature help, diagnostics)
-vim.o.winborder = 'rounded'
+vim.opt.formatoptions:remove 'o' -- `o` should not continue comments
+vim.o.winborder = 'rounded' -- border on all floats (hover, signature, diagnostics)
 
 local is_win32 = vim.fn.has 'win32' == 1
 -- `gf` path shenaningans
@@ -133,30 +125,13 @@ vim.api.nvim_create_user_command('ExecuteAfterXMinutes', function(opts)
   vim.defer_fn(function() vim.cmd(command) end, millis)
 end, {})
 
----@type table<string, uv.uv_timer_t|nil>
-local timers = {
-  every_x_min = nil,
-}
-
-vim.api.nvim_create_user_command('ExecuteEveryXMinutes', function(opts)
-  local minutes = tonumber(opts.fargs[1])
-  local millis = minutes * 60 * 1000
-  local command = table.concat(opts.fargs, ' ', 2)
-  timers.every_x_min = vim.loop.new_timer()
-  timers.every_x_min:start(millis, 0, wiggle_mouse)
-end, {})
-
-vim.api.nvim_create_user_command('ExecuteEveryXMinutesCancel', function(opts)
-  if timers.every_x_min ~= nil then timers.every_x_min:stop() end
-end, {})
-
-vim.keymap.set('n', '<localleader>T', function(args)
+-- TODO: collect TODOs of the buffer into the loclist
+vim.keymap.set('n', '<localleader>T', function()
   vim.cmd 'silent! lvimgrep /TODO/j %' -- flag j prevents jump to first match
   if #vim.fn.getloclist(0) > 0 then vim.cmd 'lopen' end
 end, { desc = 'buf. TODOs loclist' })
 
--- quickfix and location list windows are always 5 lines tall
--- winbar shows "<title> (<current>/<total>)"
+-- quickfix/loclist: 5 lines tall, winbar shows "<title> (<current>/<total>)"
 function _G.qf_info()
   local loc = vim.fn.getwininfo(vim.fn.win_getid())[1].loclist == 1
   local info = loc and vim.fn.getloclist(0, { size = 0, title = 0, idx = 0 }) or vim.fn.getqflist { size = 0, title = 0, idx = 0 }
@@ -273,20 +248,14 @@ end, {
 
 vim.pack.add {
   fn.gh 'danymat/neogen',
-  fn.gh 'tpope/vim-abolish', -- :help abolish, :%S/box{,es}/bag{,s}/g   crc crs cr. cru crk
-  -- fn.gh 'tpope/vim-rsi', -- :help rsi, provides Readline (Emacs) mappings for insert and command line
-  fn.gh 'nvim-mini/mini.bracketed', -- Configurable Lua functions to go forward/backward to a certain target
-  -- fn.gh 'tpope/vim-repeat'
-  -- fn.gh 'wincent/loupe'
-  -- fn.gh 'kevinhwang91/nvim-hlslens'
-  -- fn.gh 'godlygeek/tabular'
+  fn.gh 'tpope/vim-abolish', -- :%S/box{,es}/bag{,s}/g, crc crs cr. cru crk
+  fn.gh 'nvim-mini/mini.bracketed', -- ]/[/ jumps for a wide range of targets
 }
 
 require('mini.bracketed').setup {
   comment = { suffix = 'm' }, -- diff change ]c [c already taken, thus co[m]ment
 }
 
--- Iterate over all Lua files in the plugins directory and load them
 local plugins_dir = vim.fs.joinpath(vim.fn.stdpath 'config', 'lua', 'custom', 'plugins')
 for file_name, type in vim.fs.dir(plugins_dir) do
   if type == 'file' and file_name:match '%.lua$' and file_name ~= 'init.lua' then
@@ -333,10 +302,6 @@ vim.keymap.set('n', '<c-right>', '<cmd>vertical resize +5<cr>')
 vim.keymap.set('n', '<c-down>', '<cmd>resize -5<cr>')
 vim.keymap.set('n', '<c-up>', '<cmd>resize +5<cr>')
 
--- connect to databases "tpope/vim-dadbod",
--- https://github.com/wezm/rsspls rrs please, make rss from website
--- https://github.com/wezm/titlecase titlecase - is a small tool and library (crate) that capitalizes English text according to a style defined by John Gruber
-
 require('custom.unslop').setup { keymap = '<localleader>u' }
 require('custom.at_file_mention').setup {
   filetypes = { 'markdown', 'markdown.mdx' },
@@ -349,7 +314,7 @@ vim.api.nvim_create_user_command('RemoveUmlauts', function()
     vim.cmd('%s/' .. from .. '/' .. to .. '/ge')
   end
 end, {})
-local a = true
+
 vim.cmd [[
   iabbrev teh the
   iabbrev adn and

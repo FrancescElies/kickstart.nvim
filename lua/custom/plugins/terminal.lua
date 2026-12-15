@@ -1,12 +1,5 @@
---https://github.com/akinsho/toggleterm.nvim
-
--- Terminal Mappings
 vim.keymap.set('t', '<esc><esc>', '<c-\\><c-n>', { desc = 'Enter Normal Mode' })
 vim.keymap.set('t', 'jk', '<c-\\><c-n>', { desc = 'Enter Normal Mode' })
--- vim.keymap.set('t', '<C-h>', '<cmd>wincmd h<cr>', { desc = 'go left window' })
--- vim.keymap.set('t', '<C-j>', '<cmd>wincmd j<cr>', { desc = 'go lower window' })
--- vim.keymap.set('t', '<C-k>', '<cmd>wincmd k<cr>', { desc = 'go upper window' })
--- vim.keymap.set('t', '<C-l>', '<cmd>wincmd l<cr>', { desc = 'go right window' })
 vim.keymap.set('t', '<C-w><C-w>', '<cmd>wincmd w<cr>', { desc = 'go other window' })
 vim.keymap.set('t', '<C-/>', '<cmd>close<cr>', { desc = 'Hide Terminal' })
 vim.keymap.set('t', '<c-_>', '<cmd>close<cr>', { desc = 'which_key_ignore' })
@@ -172,7 +165,3 @@ vim.keymap.set({ 'n', 't' }, '<leader>tn', ':term<cr>')
 vim.keymap.set({ 'n', 't' }, '<leader>tb', toggle_bottomterm, { desc = 'change-opt. [b]ottom term' })
 vim.keymap.set({ 'n', 't' }, '<leader>tB', win_stick_to_bottom, { desc = 'change-opt. [b]ottom term' })
 vim.keymap.set({ 'n', 't' }, '<leader>tl', send_line_to_bottom_term, { desc = 'change-opt. send [l]ine to bottom term' })
--- <C-r> doesn't work in terminal mode, it will perform `reverse search`
--- vim.keymap.set('t','sr', "'<C-\\><C-N>\"'.nr2char(getchar()).'pi'", { desc = '<C-r> fellow' })
-
--- vim.keymap.set({ 'n', 't' }, ',c', toggle_tgpt, { desc = 'c[h]atgpt' })
