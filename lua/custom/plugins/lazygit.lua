@@ -3,6 +3,7 @@ if vim.fn.executable 'lazygit' == 0 then return end
 
 local state = { buf = -1, win = -1 }
 local group = vim.api.nvim_create_augroup('custom-lazygit', { clear = true })
+local is_windows = vim.fn.has 'win32' == 1
 
 --- Repo root + git dir for `dir` (works for worktrees/submodules, avoids -p guessing).
 ---@param dir string
@@ -25,29 +26,60 @@ local function target_dir()
   return vim.fn.getcwd()
 end
 
+--- Socket of this nvim; lazygit's edit commands talk to it. `$NVIM` is only set
+--- when nvim was started with a server, so make sure one exists.
+local sock_addr
+
+---@return string? server address
+local function socket()
+  if sock_addr then return sock_addr end
+  if vim.v.servername ~= '' then
+    sock_addr = vim.v.servername
+  else
+    local ok, addr = pcall(vim.fn.serverstart)
+    if ok and type(addr) == 'string' and addr ~= '' then sock_addr = addr end
+  end
+  return sock_addr
+end
+
 --- `e` inside lazygit must open the file in *this* nvim, not a nested one.
---- lazygit >= 0.66 renamed `os.editCommand` to `os.edit`/`os.editAtLine`; we only
---- override those two keys, so the user's config.yml stays in charge of the rest.
+--- lazygit >= 0.66 renamed `os.editCommand` to `os.edit`/`os.editAtLine`; the
+--- override file is layered on top of config.yml, so only the editor keys change.
 local edit_config_path
 
 ---@return string? path to the generated override config, nil when unsupported
 local function edit_config()
   if edit_config_path ~= nil then return edit_config_path or nil end
   edit_config_path = false
-  local sock = vim.env.NVIM
-  if sock == nil or sock == '' then return end
+  local addr = socket()
+  if addr == nil then return end
   local usage = vim.system({ 'lazygit', '--help' }, { text = true }):wait()
   local help = (usage.stdout or '') .. (usage.stderr or '') -- lazygit prints usage on stderr
   if not help:find('%-%-override%-config%-file') then return end
 
   local function yaml(s) return "'" .. s:gsub("'", "''") .. "'" end
-  -- <C-\><C-n> leaves terminal-mode, `wincmd p` leaves the float, then edit
-  local jump = [[nvim --server "$NVIM" --remote-send '<C-\><C-n>:silent! wincmd p<CR>:edit%s{{filename}}<CR>']]
+  -- bake in the socket: `$NVIM` is a POSIX shell expansion, `%NVIM%` a cmd one.
+  local server = is_windows and ('"%s"'):format(addr) or ("'%s'"):format(addr)
+  local edit, at_line
+  if is_windows then
+    -- --remote-send needs quotes that cmd/PowerShell mangle; --remote-tab needs none.
+    edit = ('nvim --server %s --remote-tab {{filename}}'):format(server)
+    at_line = edit
+  else
+    -- one command line only: a 2nd remote-send races nvim's typeahead and gets dropped.
+    -- <C-\><C-n> leaves terminal-mode, `wincmd p` leaves the float, then edit.
+    -- lazygit shell-quotes {{filename}}, so it must go through fnameescape(), not `:edit`.
+    local send = [[--remote-send '<C-\><C-n>:wincmd p|execute "edit%s" . fnameescape({{filename}})<CR>']]
+    local prefix = ('nvim --server %s '):format(server)
+    edit = prefix .. send:format ' '
+    at_line = prefix .. send:format(' +" . {{line}} . " ')
+  end
   local path = vim.fn.stdpath 'cache' .. '/lazygit-nvim.yml'
   vim.fn.writefile({
     'os:',
-    '  edit: ' .. yaml(jump:format ' '),
-    '  editAtLine: ' .. yaml(jump:format ' +{{line}} '),
+    '  edit: ' .. yaml(edit),
+    '  editAtLine: ' .. yaml(at_line),
+    '  editInTerminal: false', -- the editor is the running nvim, nothing to suspend
   }, path)
   edit_config_path = path
   return path
@@ -55,10 +87,13 @@ end
 
 --- Commit/rebase edits need a *blocking* editor; only neovim-remote can wait.
 --- (vanilla `nvim --server` cannot: `--remote-wait` is unimplemented, E5600)
+--- Unix only: the command below relies on POSIX quoting.
+---@return table<string,string>?
 local function editor_env()
-  if vim.fn.executable 'nvr' == 0 or vim.env.NVIM == nil then return end
+  local sock = socket()
+  if is_windows or vim.fn.executable 'nvr' == 0 or sock == nil then return end
   local cmd = "nvr -cc split --remote-wait +'setlocal bufhidden=wipe'"
-  return { EDITOR = cmd, VISUAL = cmd, GIT_EDITOR = cmd, GIT_SEQUENCE_EDITOR = cmd }
+  return { NVIM = sock, EDITOR = cmd, VISUAL = cmd, GIT_EDITOR = cmd, GIT_SEQUENCE_EDITOR = cmd }
 end
 
 local function float_config()
@@ -75,7 +110,7 @@ local function float_config()
   }
 end
 
---- Hide the float but keep lazygit running (toggle back shows the same state).
+--- Hide the float but keep lazygit running (toggling back shows the same state).
 local function hide()
   if vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
   state.win = -1
@@ -99,10 +134,10 @@ end
 ---@param dir string? directory to resolve the repo from (defaults to current buffer's)
 local function open(dir)
   if vim.api.nvim_buf_is_valid(state.buf) then
-    if not vim.api.nvim_win_is_valid(state.win) then
-      state.win = vim.api.nvim_open_win(state.buf, true, float_config())
-    else
+    if vim.api.nvim_win_is_valid(state.win) then
       vim.api.nvim_set_current_win(state.win)
+    else
+      state.win = vim.api.nvim_open_win(state.buf, true, float_config())
     end
     vim.cmd 'startinsert'
     return
@@ -124,15 +159,20 @@ local function open(dir)
   for _, lhs in ipairs { 'q', '<Esc>' } do
     vim.keymap.set('n', lhs, hide, { buffer = state.buf, desc = 'Hide lazygit' })
   end
+  -- terminal-mode escape hatch: <leader> is typed into lazygit while inserting
+  vim.keymap.set('t', '<C-q>', hide, { buffer = state.buf, desc = 'Hide lazygit' })
 
   local cmd = { 'lazygit', '-w', repo.root, '-g', repo.gitdir }
   local config = edit_config()
   if config then vim.list_extend(cmd, { '--override-config-file', config }) end
 
+  local job_env = editor_env() or {}
+  if job_env.NVIM == nil then job_env.NVIM = socket() end
+
   vim.fn.jobstart(cmd, {
     term = true,
     cwd = repo.root,
-    env = editor_env(),
+    env = job_env,
     on_exit = function() vim.schedule(on_exit) end,
   })
 
