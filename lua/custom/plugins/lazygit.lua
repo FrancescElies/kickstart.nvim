@@ -42,9 +42,10 @@ local function socket()
   return sock_addr
 end
 
---- `e` inside lazygit must open the file in *this* nvim, not a nested one.
---- lazygit >= 0.66 renamed `os.editCommand` to `os.edit`/`os.editAtLine`; the
---- override file is layered on top of config.yml, so only the editor keys change.
+--- `e` must open the file in *this* nvim (not a nested one) and hide the float,
+--- `q` must hide instead of quitting. Written to an override config that lazygit
+--- layers on top of config.yml, so only the keys below are overridden.
+--- (lazygit >= 0.66 renamed `os.editCommand` to `os.edit`/`os.editAtLine`.)
 local edit_config_path
 
 ---@return string? path to the generated override config, nil when unsupported
@@ -60,16 +61,18 @@ local function edit_config()
   local function yaml(s) return "'" .. s:gsub("'", "''") .. "'" end
   -- bake in the socket: `$NVIM` is a POSIX shell expansion, `%NVIM%` a cmd one.
   local server = is_windows and ('"%s"'):format(addr) or ("'%s'"):format(addr)
+  local hide_cmd = ('nvim --server %s --remote-expr "execute(\'LazygitHide\')"'):format(server)
   local edit, at_line
   if is_windows then
     -- --remote-send needs quotes that cmd/PowerShell mangle; --remote-tab needs none.
-    edit = ('nvim --server %s --remote-tab {{filename}}'):format(server)
+    edit = ('nvim --server %s --remote-tab {{filename}}'):format(server) .. ' && ' .. hide_cmd
     at_line = edit
   else
     -- one command line only: a 2nd remote-send races nvim's typeahead and gets dropped.
     -- <C-\><C-n> leaves terminal-mode, `wincmd p` leaves the float, then edit.
     -- lazygit shell-quotes {{filename}}, so it must go through fnameescape(), not `:edit`.
-    local send = [[--remote-send '<C-\><C-n>:wincmd p|execute "edit%s" . fnameescape({{filename}})<CR>']]
+    -- LazygitHide hides the float once the file is open: keep lazygit's state.
+    local send = [[--remote-send '<C-\><C-n>:wincmd p|execute "edit%s" . fnameescape({{filename}})|LazygitHide<CR>']]
     local prefix = ('nvim --server %s '):format(server)
     edit = prefix .. send:format ' '
     at_line = prefix .. send:format(' +" . {{line}} . " ')
@@ -80,6 +83,14 @@ local function edit_config()
     '  edit: ' .. yaml(edit),
     '  editAtLine: ' .. yaml(at_line),
     '  editInTerminal: false', -- the editor is the running nvim, nothing to suspend
+    -- `q` hides instead of quitting. A lazygit custom command (not an nvim
+    -- terminal map) is what keeps `q` typable inside lazygit's own prompts.
+    'customCommands:',
+    "  - key: 'q'",
+    "    context: 'global'",
+    '    command: ' .. yaml(hide_cmd),
+    "    description: 'hide the lazygit float'",
+    '    output: none',
   }, path)
   edit_config_path = path
   return path
@@ -110,28 +121,33 @@ local function float_config()
   }
 end
 
---- Hide the float but keep lazygit running (toggling back shows the same state).
-local function hide()
-  if vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
-  state.win = -1
-end
-
-local function destroy()
-  hide()
-  if vim.api.nvim_buf_is_valid(state.buf) then vim.api.nvim_buf_delete(state.buf, { force = true }) end
-  state.buf = -1
-end
-
-local function on_exit()
-  destroy()
-  -- lazygit may have checked out/discarded/amended files behind our buffers
+--- lazygit may have checked out/discarded/amended files behind our buffers
+local function refresh()
   vim.cmd 'silent! checktime'
   vim.cmd 'redraw!'
   local ok, gitsigns = pcall(require, 'gitsigns')
   if ok and type(gitsigns.refresh) == 'function' then pcall(gitsigns.refresh) end
 end
 
----@param dir string? directory to resolve the repo from (defaults to current buffer's)
+--- Hide the float but keep lazygit running (toggling back shows the same state).
+local function hide()
+  if vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
+  state.win = -1
+  refresh()
+end
+
+local function destroy()
+  if vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
+  state.win = -1
+  if vim.api.nvim_buf_is_valid(state.buf) then vim.api.nvim_buf_delete(state.buf, { force = true }) end
+  state.buf = -1
+  refresh()
+end
+
+local function on_exit()
+  destroy()
+end
+
 local function open(dir)
   if vim.api.nvim_buf_is_valid(state.buf) then
     if vim.api.nvim_win_is_valid(state.win) then
@@ -155,11 +171,12 @@ local function open(dir)
   vim.bo[state.buf].bufhidden = 'hide' -- keep the terminal alive when toggled off
   vim.bo[state.buf].swapfile = false
 
-  -- only normal-mode maps: a `t`-mode `q` would block typing `q` in lazygit prompts
+  -- `q` hides instead of quitting lazygit, so its place in the UI is not lost
   for _, lhs in ipairs { 'q', '<Esc>' } do
     vim.keymap.set('n', lhs, hide, { buffer = state.buf, desc = 'Hide lazygit' })
   end
-  -- terminal-mode escape hatch: <leader> is typed into lazygit while inserting
+  -- `q` is handled by a lazygit custom command (see edit_config), so a literal
+  -- `q` still works in lazygit's prompts. <leader> can't reach us while inserting.
   vim.keymap.set('t', '<C-q>', hide, { buffer = state.buf, desc = 'Hide lazygit' })
 
   local cmd = { 'lazygit', '-w', repo.root, '-g', repo.gitdir }
@@ -169,13 +186,14 @@ local function open(dir)
   local job_env = editor_env() or {}
   if job_env.NVIM == nil then job_env.NVIM = socket() end
 
-  vim.fn.jobstart(cmd, {
+  state.job = vim.fn.jobstart(cmd, {
     term = true,
     cwd = repo.root,
     env = job_env,
     on_exit = function() vim.schedule(on_exit) end,
   })
 
+  refresh()
   vim.cmd 'startinsert'
 end
 
@@ -194,3 +212,9 @@ vim.keymap.set('n', '<leader>gs', toggle, { desc = '[g]it lazygit toggle' })
 vim.api.nvim_create_user_command('Lazygit', function(cmd)
   open(cmd.args ~= '' and vim.fn.expand(cmd.args) or nil)
 end, { nargs = '?', complete = 'dir', desc = 'Open lazygit in a float' })
+vim.api.nvim_create_user_command('LazygitHide', hide, { desc = 'Hide the lazygit float, keep it running' })
+vim.api.nvim_create_user_command('LazygitQuit', function()
+  if state.job and state.job > 0 then vim.fn.jobstop(state.job) end
+  state.job = nil
+  destroy()
+end, { desc = 'Stop lazygit and drop the float' })
