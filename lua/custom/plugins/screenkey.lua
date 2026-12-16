@@ -2,8 +2,6 @@
 -- https://github.com/justDeeevin/NuhxBoard
 -- carnac
 -- keyviz
-return {
-  'NStefan002/screenkey.nvim',
-  lazy = false,
-  version = '*', -- or branch = "main", to use the latest commit
-}
+vim.pack.add { 'https://github.com/NStefan002/screenkey.nvim' }
+
+require('screenkey').setup {}

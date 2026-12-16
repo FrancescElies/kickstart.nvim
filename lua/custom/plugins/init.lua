@@ -196,7 +196,8 @@ local function async_make(opts)
   local cmd = opts.args ~= '' and opts.args or 'zig build'
   local tmpfile = vim.fn.tempname()
 
-  vim.fn.jobstart({ cmd }, {
+  -- string form: jobstart runs it through 'shell', so `zig build` becomes program + args
+  vim.fn.jobstart(cmd, {
     on_exit = function(job_id, code, event)
       vim.schedule(function()
         vim.cmd('cfile ' .. tmpfile)
@@ -239,7 +240,7 @@ end, {
     local unique_clients = {}
     local clients = {}
     for _, client in ipairs(vim.lsp.get_clients {}) do
-      if unique_clients[client.name] ~= nil then table.insert(clients, client.name) end
+      if unique_clients[client.name] == nil then table.insert(clients, client.name) end
       unique_clients[client.name] = true
     end
 

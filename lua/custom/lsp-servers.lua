@@ -1,4 +1,5 @@
-vim.lsp.log.set_level 'debug'
+-- `:LspLog`; raise to 'debug' only while troubleshooting
+vim.lsp.log.set_level 'warn'
 
 local js_format = {
   format = {

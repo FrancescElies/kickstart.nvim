@@ -82,18 +82,19 @@ local handlers = {
 
 -- Adapted from https://github.com/tjdevries/config_manager/blob/1a93f03dfe254b5332b176ae8ec926e69a5d9805/xdg_config/nvim/lua/tj/snips/ft/go.lua
 local function go_result_type(info)
-	local cursor_node = vim.treesitter.get_node()
-  local scope = ts_locals.get_scope_tree(cursor_node, 0)
-
+  local cursor_node = vim.treesitter.get_node()
   local function_node
-  for _, v in ipairs(scope) do
-    if v:type() == 'function_declaration' or v:type() == 'method_declaration' or v:type() == 'func_literal' then
-      function_node = v
+  while cursor_node do
+    local kind = cursor_node:type()
+    if kind == 'function_declaration' or kind == 'method_declaration' or kind == 'func_literal' then
+      function_node = cursor_node
       break
     end
+    cursor_node = cursor_node:parent()
   end
 
   local query = vim.treesitter.query.get('go', 'LuaSnip_Result')
+  if not function_node or not query then return { t 'nil' } end
   for _, node in query:iter_captures(function_node, 0) do
     if handlers[node:type()] then return handlers[node:type()](node, info) end
   end
@@ -113,7 +114,7 @@ local go_ret_vals = function(args)
   )
 end
 
-ls.add_snippets('golang', {
+ls.add_snippets('go', {
   -- Adapted from https://github.com/tjdevries/config_manager/blob/1a93f03dfe254b5332b176ae8ec926e69a5d9805/xdg_config/nvim/lua/tj/snips/ft/go.lua
   s('smart_err', {
     i(1, { 'val' }),

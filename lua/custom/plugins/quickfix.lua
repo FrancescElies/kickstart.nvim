@@ -18,8 +18,8 @@ local function quickfix_severity(severity)
   end
 end
 
-vim.api.nvim_create_user_command('QuickLevelError', function() quickfix_severity(vim.diagnostic.severity.ERROR) end, {})
-vim.api.nvim_create_user_command('QuickLevelWarning', function() quickfix_severity(vim.diagnostic.severity.WARN) end, {})
+vim.api.nvim_create_user_command('QuickLevelError', quickfix_severity(vim.diagnostic.severity.ERROR), {})
+vim.api.nvim_create_user_command('QuickLevelWarning', quickfix_severity(vim.diagnostic.severity.WARN), {})
 
 local function jump_diagnostic_by_severity(opts)
   local count = opts.count or 1

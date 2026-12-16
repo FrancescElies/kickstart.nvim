@@ -70,7 +70,6 @@ vim.api.nvim_create_user_command('ScreenAliveOff', function()
   end
   if mouse_timer and mouse_timer:is_active() then
     mouse_timer:stop()
-    mouse_timer:close()
   end
 end, {})
 
@@ -100,10 +99,12 @@ vim.api.nvim_create_user_command('ScreenAliveOn', function()
     vim.api.nvim_set_hl(0, 'StatuslinePid', { fg = '#aaaaaa', bg = '#a23f39', bold = true })
     print 'Ready to take quick notes anytime!'
   end
-  if mouse_timer then mouse_timer:start(0, 100, function()
+  -- ScreenAliveOff only stops the timer; a closed handle cannot be restarted
+  if not mouse_timer or mouse_timer:is_closing() then mouse_timer = vim.uv.new_timer() end
+  mouse_timer:start(0, 100, function()
     move_mouse_relative(1, 1)
     move_mouse_relative(-1, -1)
-  end) end
+  end)
 end, {})
 
 vim.api.nvim_create_user_command('WinLockScreen', function(opts)

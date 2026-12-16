@@ -92,7 +92,7 @@ do
       if name == 'telescope-fzf-native.nvim' then
         -- zig is what upstream recommends; fall back to make when it is missing
         if vim.fn.executable 'zig' == 0 then
-          if vim.fn.executable 'make' == 1 then run_build(name, { 'make' }, ev.data.path) end
+          if vim.fn.executable 'make' == 1 then fn.run_build(name, { 'make' }, ev.data.path) end
           return
         end
         vim.system({ 'mkdir', 'build' }, { cwd = ev.data.path }):wait()
@@ -111,12 +111,12 @@ do
           outfile,
           'src/fzf.c',
         }
-        run_build(name, cmd, ev.data.path)
+        fn.run_build(name, cmd, ev.data.path)
         return
       end
 
       if name == 'LuaSnip' then
-        if is_unix and vim.fn.executable 'make' == 1 then run_build(name, { 'make', 'install_jsregexp' }, ev.data.path) end
+        if is_unix and vim.fn.executable 'make' == 1 then fn.run_build(name, { 'make', 'install_jsregexp' }, ev.data.path) end
         return
       end
 
@@ -127,7 +127,7 @@ do
       end
 
       if name == 'markdown-preview' then
-        if vim.fn.executable 'npm' == 1 then run_build(name, { 'npm', 'install' }, ev.data.path) end
+        if vim.fn.executable 'npm' == 1 then fn.run_build(name, { 'npm', 'install' }, ev.data.path) end
         return
       end
     end,
@@ -728,6 +728,10 @@ do
       default = { 'lsp', 'path', 'snippets', 'buffer' },
       per_filetype = {
         markdown = { 'lsp', 'path', 'snippets' },
+        sql = { 'snippets', 'dadbod', 'buffer' },
+      },
+      providers = {
+        dadbod = { name = 'Dadbod', module = 'vim_dadbod_completion.blink' },
       },
     },
     snippets = { preset = 'luasnip' },

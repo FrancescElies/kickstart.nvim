@@ -135,7 +135,7 @@ vim.keymap.set('n', '<leader>vm', "<cmd>new | put=execute('messages')<cr>", { de
 
 vim.keymap.set('n', 'cor', '<cmd>set invrelativenumber<cr>', { desc = 'change-opt. [r]elativenumber' })
 vim.keymap.set('n', 'cow', '<cmd>set invwrapscan<cr>', { desc = 'change-opt. search [w]rap-around' })
-vim.keymap.set('n', 'cow', '<cmd>set invwrap<cr>', { desc = 'change-opt. [w]rap' })
+vim.keymap.set('n', 'coW', '<cmd>set invwrap<cr>', { desc = 'change-opt. [W]rap' })
 vim.keymap.set('n', 'co/', '<cmd>set invhlsearch<cr>', { desc = 'change-opt. highlight [/] search' })
 vim.keymap.set('n', 'cos', '<cmd>set invspell<cr>', { desc = 'change-opt. [s]pell' })
 vim.keymap.set('n', 'coi', '<cmd>set invignorecase<cr>', { desc = 'change-opt. [i]gnorecase' })
@@ -160,13 +160,9 @@ vim.keymap.set('v', ']e', ":m '>+1<CR>gv=gv", { desc = 'move selection down' })
 vim.keymap.set('n', '<localleader>v', '<cmd>vs<cr><c-f>:set scb<cr><c-w>h<cmd>set scb<cr>', { desc = 'continue [v]iew' })
 vim.keymap.set('n', '<localleader>V', '<cmd>set noscb<cr>', { desc = 'stop continue [v]iew' })
 
--- Move lines in visual mode
-vim.keymap.set({ 'n', 'x' }, '[e', ":m '<-2<CR>gv=gv", { desc = 'move line up' })
-vim.keymap.set({ 'n', 'x' }, ']e', ":m '>+1<CR>gv=gv", { desc = 'move line down' })
-
 -- Create empty lines
 vim.keymap.set('n', '[<space>', ":<c-u>put! =repeat(nr2char(10), v:count1)<cr>'[", { desc = 'add empty line up' })
-vim.keymap.set('n', '[<space>', ':<c-u>put =repeat(nr2char(10), v:count1)<cr>', { desc = 'add empty line down' })
+vim.keymap.set('n', ']<space>', ':<c-u>put =repeat(nr2char(10), v:count1)<cr>', { desc = 'add empty line down' })
 
 vim.keymap.set({ 'n', 'x' }, 's/', [[:s,/,\\,g<cr>]], { desc = 'substitute / with \\' })
 vim.keymap.set({ 'n', 'x' }, 's\\', [[:s,\\,/,g<cr>]], { desc = 'substitute \\ with /' })

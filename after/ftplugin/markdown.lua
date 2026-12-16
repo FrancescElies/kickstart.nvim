@@ -47,6 +47,11 @@ end
 local converters = {
   makurust = {
     cmd = function(input, _) return { 'makurust', input } end,
+    -- makurust writes <input>.html next to the input; move it into build/
+    post = function(output, input)
+      local produced = input:gsub('%.md$', '') .. '.html'
+      if produced ~= output and vim.uv.fs_stat(produced) then vim.uv.fs_rename(produced, output) end
+    end,
   },
   comrak = {
     cmd = function(input, output)
@@ -104,7 +109,7 @@ local function start_converter(opts)
   vim.fn.jobstart(conv.cmd(input, output), {
     on_exit = function(_, code)
       if code == 0 then
-        if conv.post then conv.post(output) end
+        if conv.post then conv.post(output, input) end
         vim.notify(('%s: %s (%.1fs)'):format(name, output, (vim.uv.hrtime() - t0) / 1e9), vim.log.levels.INFO)
         -- shortcut: can't detect a real open tab; open once per file per nvim session, the page auto-reloads itself
         if not opened[output] then
@@ -128,7 +133,10 @@ local function start_mermaid_cli(opts)
   local output = vim.fs.normalize(opts.output)
 
   local cfg = ensure_mmdc_cfg()
-  vim.fn.jobstart({ 'mmdc', '-i', input, '-o', output, '-p', cfg }, {
+  local cmd = { 'mmdc', '-i', input, '-o', output }
+  -- `-p` takes a value, so only pass it when a config actually exists
+  if cfg then vim.list_extend(cmd, { '-p', cfg }) end
+  vim.fn.jobstart(cmd, {
     on_exit = function(_, code)
       if code == 0 then
         vim.notify('mmdc: ' .. output, vim.log.levels.INFO)
@@ -193,7 +201,11 @@ do
     local project = os.getenv 'PROJECT'
     local repo = os.getenv 'REPO'
     if org == nil or project == nil or repo == nil then
-      vim.notify('cwd=' .. vim.fn.getcwd() ' org=' .. org or '<nil>' .. ' project=' .. project or '<nil>' .. ' repo=' .. repo or '<nil>', vim.log.levels.ERROR)
+      local function shown(value) return type(value) == 'string' and value or '<nil>' end
+      vim.notify(
+        ('cwd=%s org=%s project=%s repo=%s'):format(vim.fn.getcwd(), shown(org), shown(project), shown(repo)),
+        vim.log.levels.ERROR
+      )
       return
     end
 
