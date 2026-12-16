@@ -1,7 +1,12 @@
--- https://github.com/ThoNohT/NohBoard
--- https://github.com/justDeeevin/NuhxBoard
--- carnac
--- keyviz
-vim.pack.add { 'https://github.com/NStefan002/screenkey.nvim' }
-
-require('screenkey').setup {}
+-- Screenkey: on-screen key display overlay (useful for screencasts/demos).
+--
+-- https://github.com/NStefan002/screenkey.nvim
+--
+-- To use it again:
+--   vim.pack.add { 'https://github.com/NStefan002/screenkey.nvim' }
+--   require('screenkey').setup {}
+--   then toggle with `:Screenkey` / `:Screenkey toggle`
+--
+-- See also: NohBoard (https://github.com/ThoNohT/NohBoard),
+-- NuhxBoard (https://github.com/justDeeevin/NuhxBoard), carnac, keyviz.
+return {}
