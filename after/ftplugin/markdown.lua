@@ -41,18 +41,11 @@ local function ensure_mmdc_cfg()
   return path
 end
 
--- Switch with :MarkdownConverter makurust|comrak (or vim.g.markdown_converter)
--- makurust: `cargo install --locked --git https://github.com/fromgodd/makurust makurust` (writes <input>.html itself)
--- comrak:   `cargo binstall comrak` (bare fragment, so we prepend CSS to cap image width)
+-- Switch with :MarkdownConverter comrak (or vim.g.markdown_converter); add more backends below.
+-- comrak: `cargo binstall comrak` (bare fragment, so we prepend CSS to cap image width)
+-- (makurust was removed: it only writes <input>.html next to the input. To restore it, add
+--  makurust = { cmd = function(input) return { 'makurust', input } end } and rename its output.)
 local converters = {
-  makurust = {
-    cmd = function(input, _) return { 'makurust', input } end,
-    -- makurust writes <input>.html next to the input; move it into build/
-    post = function(output, input)
-      local produced = input:gsub('%.md$', '') .. '.html'
-      if produced ~= output and vim.uv.fs_stat(produced) then vim.uv.fs_rename(produced, output) end
-    end,
-  },
   comrak = {
     cmd = function(input, output)
       return { 'comrak', '--unsafe', '--syntax-highlighting', 'InspiredGitHub', '-e', 'table,tasklist,strikethrough,autolink', '-o', output, input }
