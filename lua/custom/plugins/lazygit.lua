@@ -46,17 +46,24 @@ end
 --- `q` must hide instead of quitting. Written to an override config that lazygit
 --- layers on top of config.yml, so only the keys below are overridden.
 --- (lazygit >= 0.66 renamed `os.editCommand` to `os.edit`/`os.editAtLine`.)
-local edit_config_path
+local override_supported -- nil until probed
+local override_file -- ours alone; removed on exit so the cache doesn't fill up
 
+local function supports_override()
+  if override_supported == nil then
+    local usage = vim.system({ 'lazygit', '--help' }, { text = true }):wait()
+    local help = (usage.stdout or '') .. (usage.stderr or '') -- lazygit prints usage on stderr
+    override_supported = help:find('%-%-override%-config%-file') ~= nil
+  end
+  return override_supported
+end
+
+--- Rewritten on every open, and per nvim instance: the socket is per-instance,
+--- so a single shared file would let one nvim point another at a dead address.
 ---@return string? path to the generated override config, nil when unsupported
 local function edit_config()
-  if edit_config_path ~= nil then return edit_config_path or nil end
-  edit_config_path = false
   local addr = socket()
-  if addr == nil then return end
-  local usage = vim.system({ 'lazygit', '--help' }, { text = true }):wait()
-  local help = (usage.stdout or '') .. (usage.stderr or '') -- lazygit prints usage on stderr
-  if not help:find('%-%-override%-config%-file') then return end
+  if addr == nil or not supports_override() then return end
 
   local function yaml(s) return "'" .. s:gsub("'", "''") .. "'" end
   -- bake in the socket: `$NVIM` is a POSIX shell expansion, `%NVIM%` a cmd one.
@@ -77,7 +84,8 @@ local function edit_config()
     edit = prefix .. send:format ' '
     at_line = prefix .. send:format(' +" . {{line}} . " ')
   end
-  local path = vim.fn.stdpath 'cache' .. '/lazygit-nvim.yml'
+  -- one file per nvim instance: the socket address is what makes it unique
+  local path = ('%s/lazygit-nvim-%s.yml'):format(vim.fn.stdpath 'cache', addr:gsub('[^%w._-]', '_'))
   vim.fn.writefile({
     'os:',
     '  edit: ' .. yaml(edit),
@@ -92,7 +100,7 @@ local function edit_config()
     "    description: 'hide the lazygit float'",
     '    output: none',
   }, path)
-  edit_config_path = path
+  override_file = path
   return path
 end
 
@@ -200,6 +208,13 @@ end
 local function toggle()
   if vim.api.nvim_win_is_valid(state.win) then hide() else open() end
 end
+
+vim.api.nvim_create_autocmd('VimLeavePre', {
+  group = group,
+  callback = function()
+    if override_file then pcall(vim.fn.delete, override_file) end
+  end,
+})
 
 vim.api.nvim_create_autocmd('VimResized', {
   group = group,
