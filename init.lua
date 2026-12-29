@@ -163,9 +163,9 @@ do
       { '<localleader>h', group = 'Git Hunk' },
       { '<leader>h', group = 'Git Hunk', mode = { 'n', 'v' } },
       { '<leader>l', group = 'Lua' },
-      { '<leader>n', group = 'Notes' },
       { '<leader>q', group = 'Quickfix' },
       { '<leader>s', group = 'Search' },
+      { '<leader>sn', group = 'Notes' },
       { '<leader>t', group = 'Term' },
       { '<localleader>y', group = 'Yank' },
       { 'Z', group = 'Session', mode = { 'n' } },
@@ -502,7 +502,15 @@ do
   vim.keymap.set('n', '<leader><leader>', builtin.buffers, { desc = '[ ] Find existing buffers' })
   vim.keymap.set('n', '<leader>sc', builtin.commands, { desc = '[S]earch [C]ommands' })
   vim.keymap.set('n', 'ls', builtin.buffers, { desc = '[ ] Find existing buffers' })
-  vim.keymap.set('n', '<leader>se', builtin.symbols, { desc = '[S]earch [e]moji' })
+  vim.keymap.set('n', '<leader>se', function()
+    if vim.fn.executable 'semble' == 0 then
+      return vim.notify('semble not installed: `uv tool install semble`', vim.log.levels.WARN)
+    end
+    require('custom.semble').picker()
+  end, { desc = '[S]earch [e]verything (semble semantic)' })
+  vim.keymap.set('n', '<leader>sE', function()
+    require('custom.semble').related_picker()
+  end, { desc = '[S]earch r[E]lated code (semble)' })
   vim.keymap.set(
     'n',
     '<leader>sl',
@@ -554,7 +562,8 @@ do
     { desc = '[S]earch [/] in Open Files' }
   )
 
-  vim.keymap.set('n', '<leader>sn', function() builtin.find_files { cwd = vim.fn.stdpath 'config' } end, { desc = '[S]earch [N]eovim files' })
+  -- <leader>sN: this config; <leader>sn is the notes group (lua/custom/plugins/notes.lua)
+  vim.keymap.set('n', '<leader>sN', function() builtin.find_files { cwd = vim.fn.stdpath 'config' } end, { desc = '[S]earch [N]eovim files' })
 end
 
 -- ============================================================
