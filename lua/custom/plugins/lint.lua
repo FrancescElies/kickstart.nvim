@@ -11,7 +11,6 @@ lint.linters_by_ft = lint.linters_by_ft or {}
 lint.linters_by_ft['clojure'] = nil
 lint.linters_by_ft['dockerfile'] = nil
 lint.linters_by_ft['inko'] = nil
-lint.linters_by_ft['janet'] = nil
 lint.linters_by_ft['json'] = nil
 -- lint.linters_by_ft['markdown'] = { 'vale' }
 lint.linters_by_ft['python'] = { 'ruff' }
