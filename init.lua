@@ -507,10 +507,10 @@ do
       return vim.notify('semble not installed: `uv tool install semble`', vim.log.levels.WARN)
     end
     require('custom.semble').picker()
-  end, { desc = '[S]earch [e]verything (semble semantic)' })
+  end, { desc = '[Se]mble semantic search' })
   vim.keymap.set('n', '<leader>sE', function()
     require('custom.semble').related_picker()
-  end, { desc = '[S]earch r[E]lated code (semble)' })
+  end, { desc = '[Se]mble [R]elated chunks' })
   vim.keymap.set(
     'n',
     '<leader>sl',

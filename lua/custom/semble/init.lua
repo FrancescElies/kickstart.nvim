@@ -1,0 +1,779 @@
+--- Semble integration: fast semantic code search (https://github.com/MinishLab/semble) behind
+--- a telescope picker. A small python daemon keeps the semble index warm so a query costs
+--- ~5-10ms instead of the ~2.4s a `semble search` CLI call needs to boot python + the model.
+---
+---   require('custom.semble').picker()          -- live search (drives <leader>se)
+---   require('custom.semble').related_picker()  -- chunks similar to the cursor location (<leader>sE)
+---
+--- Falls back to one-shot `semble search` when the daemon cannot be started.
+local M = {}
+
+local uv = vim.uv or vim.loop
+
+---@class SembleResult
+---@field file_path string
+---@field start_line integer
+---@field end_line integer
+---@field score number
+---@field content string
+---@field language string?
+
+local config = {
+  top_k = 30,
+  content = 'code', -- 'code' | 'docs' | 'config' | 'all'
+  debounce = 80,
+  prompt_prefix = 'Semble ',
+}
+
+local state = {
+  generation = 0,
+  script = nil,
+  candidates = nil, -- list of argv prefixes able to run the daemon, best first
+  candidate = 1,
+  proc = nil,
+  stdin = nil,
+  stdout = nil,
+  stderr = nil,
+  root = nil,
+  content = nil,
+  ready = false,
+  broken = nil, -- error string once every candidate failed
+  pending = {},
+  queue = {},
+  next_id = 0,
+  rest = '', -- partial stdout line
+  stderr_buf = {},
+  dirty = {}, -- root|content -> index needs refresh before the next query
+  on_ready = {},
+}
+
+local function notify(msg, level)
+  vim.notify(msg, level or vim.log.levels.INFO, { title = 'semble' })
+end
+
+---@param path string
+---@param limit integer
+---@return string?
+local function read_head(path, limit)
+  local fd = uv.fs_open(path, 'r', 438)
+  if not fd then
+    return nil
+  end
+  local data = uv.fs_read(fd, limit, 0)
+  uv.fs_close(fd)
+  return data
+end
+
+--- Python interpreters that have `semble` importable, best guess first.
+---@return string[][]
+local function python_candidates()
+  local out = {}
+  local seen = {}
+
+  ---@param argv string[]?
+  local function add(argv)
+    if not argv or not argv[1] or vim.fn.executable(argv[1]) ~= 1 then
+      return
+    end
+    local key = table.concat(argv, ' ')
+    if seen[key] then
+      return
+    end
+    seen[key] = true
+    table.insert(out, argv)
+  end
+
+  -- 1. the interpreter the `semble` shim is pinned to (uv tool install)
+  local shim = vim.fn.exepath 'semble'
+  if shim ~= '' then
+    local head = read_head(shim, 512) or ''
+    local shebang = head:match '^#!([^\n]+)'
+    if shebang then
+      local argv = vim.split(shebang, '%s+', { trimempty = true })
+      add(argv)
+    end
+  end
+
+  -- 2. the uv tool venv for semble, on the usual platforms
+  for _, dir in ipairs { '~/.local/share/uv/tools/semble/bin/python', '~/Library/Application Support/uv/tools/semble/bin/python' } do
+    add { (vim.fn.expand(dir)) }
+  end
+
+  -- 3. let uv resolve it (slower to start, but always correct)
+  if vim.fn.executable 'uv' == 1 then
+    add { 'uv', 'run', '--quiet', '--with', 'semble[mcp]', 'python' }
+  end
+
+  return out
+end
+
+---@return string?
+local function script_path()
+  if state.script then
+    return state.script
+  end
+  local source = debug.getinfo(1, 'S').source:sub(2)
+  local dir = vim.fs.dirname(source)
+  if not dir or dir == '' then
+    return nil
+  end
+  state.script = vim.fs.joinpath(dir, 'daemon.py')
+  return state.script
+end
+
+local function key_of(root, content)
+  return root .. '\0' .. (content or config.content)
+end
+
+---Send one request to the daemon; the callback runs when the matching reply arrives.
+---@param request table
+---@param cb fun(err: string?, response: table?)
+local function rpc(request, cb)
+  request.id = state.next_id + 1
+  state.next_id = request.id
+  state.pending[request.id] = cb
+
+  if not state.ready then
+    table.insert(state.queue, request)
+    return
+  end
+
+  local ok, err = pcall(function()
+    state.stdin:write(vim.json.encode(request) .. '\n')
+  end)
+  if not ok then
+    state.pending[request.id] = nil
+    if cb then
+      cb('semble daemon write failed: ' .. tostring(err))
+    end
+  end
+end
+
+local function flush_queue()
+  local queued = state.queue
+  state.queue = {}
+  for _, request in ipairs(queued) do
+    rpc(request, state.pending[request.id])
+  end
+end
+
+local function fail_all(err)
+  local pending = state.pending
+  state.pending = {}
+  state.queue = {}
+  for _, cb in pairs(pending) do
+    if cb then
+      pcall(cb, err)
+    end
+  end
+end
+
+local function handle_line(line)
+  if line == '' then
+    return
+  end
+  local ok, msg = pcall(vim.json.decode, line)
+  if not ok or type(msg) ~= 'table' then
+    return
+  end
+
+  if msg.ready ~= nil then
+    if msg.ready then
+      state.ready = true
+      if not msg.error then
+        vim.schedule(function()
+          local hooks = state.on_ready
+          state.on_ready = {}
+          for _, fn in ipairs(hooks) do
+            pcall(fn)
+          end
+          flush_queue()
+        end)
+      end
+    elseif msg.error then
+      notify(('semble could not index %s: %s'):format(msg.root, msg.error), vim.log.levels.ERROR)
+    end
+    return
+  end
+
+  local cb = state.pending[msg.id]
+  if not cb then
+    return
+  end
+  state.pending[msg.id] = nil
+  if msg.ok then
+    cb(nil, msg)
+  else
+    cb(msg.error or 'semble error')
+  end
+end
+
+local function on_stdout(data)
+  if not data then
+    return
+  end
+  local chunk = state.rest .. data
+  while true do
+    local nl = chunk:find('\n', 1, true)
+    if not nl then
+      break
+    end
+    handle_line(chunk:sub(1, nl - 1))
+    chunk = chunk:sub(nl + 1)
+  end
+  state.rest = chunk
+end
+
+local function stop()
+  state.generation = state.generation + 1
+  state.ready = false
+  state.queue = {}
+  state.rest = ''
+  state.stderr_buf = {}
+  if state.proc then
+    pcall(function()
+      state.proc:kill(15)
+    end)
+    state.proc = nil
+  end
+  for _, pipe in ipairs { state.stdin, state.stdout, state.stderr } do
+    if pipe then
+      pcall(function()
+        pipe:close()
+      end)
+    end
+  end
+  state.stdin, state.stdout, state.stderr = nil, nil, nil
+end
+
+local function spawn(root, content)
+  if state.broken then
+    return false, state.broken
+  end
+  if state.proc then
+    return true
+  end
+
+  local script = script_path()
+  if not script or vim.fn.filereadable(script) == 0 then
+    state.broken = 'cannot find lua/custom/semble/daemon.py'
+    return false, state.broken
+  end
+
+  state.candidates = state.candidates or python_candidates()
+  local argv = state.candidates[state.candidate]
+  if not argv then
+    state.broken = 'no python with `semble` installed (try `uv tool install semble`)'
+    return false, state.broken
+  end
+
+  local exe, args = argv[1], vim.list_slice(argv, 2)
+  vim.list_extend(args, { script, root, content })
+
+  local stdin, stdout, stderr = uv.new_pipe(false), uv.new_pipe(false), uv.new_pipe(false)
+  local generation = state.generation
+  local handle = uv.spawn(exe, { args = args, stdio = { stdin, stdout, stderr } }, function(code)
+    vim.schedule(function()
+      -- ignore exits of daemons that were already replaced or stopped on purpose
+      if generation ~= state.generation then
+        return
+      end
+      local tail = table.concat(state.stderr_buf, '\n')
+      local err = ('semble daemon exited (%s)'):format(code)
+      stop()
+      if tail ~= '' then
+        err = err .. ': ' .. tail:sub(-400)
+      end
+      fail_all(err)
+      -- try the next interpreter once, then give up for this session
+      if state.candidate < #(state.candidates or {}) then
+        state.candidate = state.candidate + 1
+        state.dirty[key_of(root, content)] = true
+        M.ensure(root, content)
+      else
+        state.broken = err
+        notify(err, vim.log.levels.ERROR)
+      end
+    end)
+  end)
+
+  if not handle then
+    pcall(function()
+      stdin:close()
+      stdout:close()
+      stderr:close()
+    end)
+    state.candidate = state.candidate + 1
+    return spawn(root, content)
+  end
+
+  state.proc = handle
+  state.stdin, state.stdout, state.stderr = stdin, stdout, stderr
+  state.root, state.content = root, content
+  state.ready = false
+
+  stdout:read_start(function(err, data)
+    if err then
+      return
+    end
+    on_stdout(data)
+  end)
+  stderr:read_start(function(_, data)
+    if data and data ~= '' then
+      table.insert(state.stderr_buf, data)
+      if #state.stderr_buf > 40 then
+        table.remove(state.stderr_buf, 1)
+      end
+    end
+  end)
+
+  return true
+end
+
+---Make sure a daemon is up for this root; queues work until the index is ready.
+---@param root string
+---@param content string?
+---@param cb fun()?
+function M.ensure(root, content, cb)
+  content = content or config.content
+  if cb then
+    table.insert(state.on_ready, cb)
+  end
+  if state.proc and state.root == root and state.content == content then
+    if state.ready then
+      local hooks = state.on_ready
+      state.on_ready = {}
+      for _, fn in ipairs(hooks) do
+        pcall(fn)
+      end
+      flush_queue()
+    end
+    return true
+  end
+
+  if state.proc then
+    -- one daemon serves every root (indexes are cached per root inside it); switching
+    -- roots just points new queries at the new one.
+    state.root, state.content = root, content
+  end
+  local ok, err = spawn(root, content)
+  if not ok then
+    notify(err or 'semble unavailable', vim.log.levels.WARN)
+    local hooks = state.on_ready
+    state.on_ready = {}
+    for _, fn in ipairs(hooks) do
+      pcall(fn)
+    end
+    return false
+  end
+  return true
+end
+
+---@param buf integer?
+---@return string
+function M.root(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  local name = vim.api.nvim_buf_get_name(buf)
+  local root = name ~= '' and vim.fs.root(name, { '.git', 'pyproject.toml', 'package.json' }) or nil
+  return root or vim.fn.getcwd()
+end
+
+---Search `root` for `query`. Runs `refresh` first when the index is known to be stale.
+---@param query string
+---@param opts { root?: string, content?: string, top_k?: integer, refresh?: boolean }
+---@param cb fun(err: string?, results: SembleResult[])
+function M.search(query, opts, cb)
+  opts = opts or {}
+  local root = opts.root or M.root()
+  local content = opts.content or config.content
+  local k = key_of(root, content)
+
+  local function run()
+    rpc({ op = 'search', root = root, query = query, content = content, top_k = opts.top_k or config.top_k }, function(err, msg)
+      cb(err, (msg and msg.results) or {})
+    end)
+  end
+
+  if not M.ensure(root, content) then
+    return M.cli_search(query, { root = root, top_k = opts.top_k }, cb)
+  end
+
+  if state.dirty[k] or opts.refresh then
+    state.dirty[k] = nil
+    rpc({ op = 'refresh', root = root, content = content }, function(err)
+      if err then
+        return cb(err)
+      end
+      run()
+    end)
+  else
+    run()
+  end
+end
+
+---Chunks similar to the chunk under the cursor.
+---@param opts { root?: string, file?: string, line?: integer, top_k?: integer, content?: string }
+---@param cb fun(err: string?, results: SembleResult[])
+function M.related(opts, cb)
+  opts = opts or {}
+  local root = opts.root or M.root()
+  local file = opts.file or vim.api.nvim_buf_get_name(0)
+  local line = opts.line or vim.api.nvim_win_get_cursor(0)[1]
+  local content = opts.content or config.content
+
+  if not M.ensure(root, content) then
+    notify('semble daemon unavailable, related search needs it', vim.log.levels.WARN)
+    return cb('semble unavailable', {})
+  end
+  rpc({ op = 'related', root = root, file = file, line = line, content = content, top_k = opts.top_k or config.top_k }, function(err, msg)
+    cb(err, (msg and msg.results) or {})
+  end)
+end
+
+---Last-resort search through the CLI (works without a daemon, ~2.4s per call).
+---@param query string
+---@param opts { root?: string, top_k?: integer }
+---@param cb fun(err: string?, results: SembleResult[])
+function M.cli_search(query, opts, cb)
+  opts = opts or {}
+  if vim.fn.executable 'semble' == 0 then
+    return cb('semble not installed')
+  end
+  local cmd = { 'semble', 'search', query, opts.root or M.root(), '--top-k', tostring(opts.top_k or config.top_k) }
+  vim.system(cmd, { text = true }, function(res)
+    vim.schedule(function()
+      if res.code ~= 0 then
+        return cb(('semble exited %s: %s'):format(res.code, (res.stderr or ''):gsub('%s+$', '')))
+      end
+      local ok, decoded = pcall(vim.json.decode, res.stdout or '')
+      if not ok then
+        return cb 'could not parse semble output'
+      end
+      cb(nil, decoded.results or {})
+    end)
+  end)
+end
+
+---Mark the index for `root` stale so the next query reindexes it.
+function M.mark_dirty(buf)
+  local root = M.root(buf)
+  state.dirty[key_of(root, config.content)] = true
+end
+
+function M.restart()
+  local root, content = state.root, state.content
+  state.broken = nil
+  state.candidate = 1
+  state.candidates = python_candidates()
+  stop()
+  fail_all 'semble restarted'
+  if root then
+    M.ensure(root, content)
+  end
+  notify('semble daemon restarted')
+end
+
+function M.stop()
+  stop()
+end
+
+local function filetype_for(result)
+  return vim.filetype.match { filename = result.file_path } or ''
+end
+
+---Telescope entry for a semble result.
+local function entry_maker(root)
+  return function(result)
+    local location = ('%s:%d-%d'):format(result.file_path, result.start_line, result.end_line)
+    return {
+      value = result,
+      content = result.content,
+      display = function(entry)
+        return ('%s  %.3f'):format(entry.display_name, entry.value.score)
+      end,
+      display_name = location,
+      ordinal = location .. ' ' .. result.content,
+      path = vim.fs.joinpath(root, result.file_path),
+      filename = result.file_path,
+      lnum = result.start_line,
+      score = result.score,
+    }
+  end
+end
+
+---Render the chunk itself: it is exactly the matched region, so no file read is needed.
+local function define_preview(self, entry)
+  local buf = self.state.bufnr
+  local value = entry.value or {}
+  local lines = vim.split(value.content or '', '\n', { plain = true })
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].filetype = filetype_for(value)
+  vim.bo[buf].modifiable = false
+end
+
+local function previewer()
+  return require('telescope.previewers').new_buffer_previewer {
+    title = 'Semble',
+    dyn_title = function(_, entry)
+      return ('%s [%.3f]'):format(entry.display_name, entry.value.score)
+    end,
+    define_preview = define_preview,
+  }
+end
+
+local function open(entry, mode)
+  local cmd = 'edit'
+  if mode == 'split' then
+    cmd = 'split'
+  elseif mode == 'vsplit' then
+    cmd = 'vsplit'
+  elseif mode == 'tab' then
+    cmd = 'tabedit'
+  end
+  vim.cmd(cmd .. ' ' .. vim.fn.fnameescape(entry.value.file_path))
+  vim.api.nvim_win_set_cursor(0, { math.min(entry.value.start_line, vim.api.nvim_buf_line_count(0)), 0 })
+  vim.cmd 'normal! zz'
+end
+
+local function attach_actions(prompt_bufnr)
+  local actions = require 'telescope.actions'
+  local action_state = require 'telescope.actions.state'
+
+  local function selected(mode)
+    return function()
+      local entry = action_state.get_selected_entry()
+      if entry then
+        actions.close(prompt_bufnr)
+        open(entry, mode)
+      end
+    end
+  end
+
+  local function qflist()
+    local picker = action_state.get_current_picker(prompt_bufnr)
+    local items = {}
+    for _, entry in ipairs(picker:get_selection()) do
+      if entry.value then
+        table.insert(items, { filename = entry.value.file_path, lnum = entry.value.start_line, text = entry.display_name })
+      end
+    end
+    if #items == 0 then
+      return
+    end
+    actions.close(prompt_bufnr)
+    vim.fn.setqflist(items)
+    vim.cmd 'copen'
+  end
+
+  local function yank()
+    local entry = action_state.get_selected_entry()
+    if entry then
+      vim.fn.setreg('+', entry.display_name)
+      notify('yanked ' .. entry.display_name)
+    end
+  end
+
+  return {
+    ['<CR>'] = selected 'edit',
+    ['<C-s>'] = selected 'split',
+    ['<C-v>'] = selected 'vsplit',
+    ['<C-t>'] = selected 'tab',
+    ['<C-q>'] = qflist,
+    ['<C-o>'] = qflist,
+    ['<C-y>'] = yank,
+  }
+end
+
+local function setup_picker(opts)
+  return {
+    prompt_title = opts.prompt_title or 'Semble (semantic code search)',
+    prompt_prefix = config.prompt_prefix,
+    results_title = 'Semble',
+    sorter = require('telescope.sorters').empty(),
+    previewer = previewer(),
+    finder = require('telescope.finders').new_table { results = {}, entry_maker = entry_maker(opts.root) },
+    attach_mappings = function(prompt_bufnr)
+      local maps = attach_actions(prompt_bufnr)
+      require('telescope.actions').select_default:replace(function()
+        maps['<CR>']()
+      end)
+      for lhs, rhs in pairs(maps) do
+        vim.keymap.set('i', lhs, function()
+          rhs()
+        end, { buffer = prompt_bufnr })
+      end
+      return true
+    end,
+  }
+end
+
+---Live picker: every keystroke in the prompt re-queries the warm daemon.
+---@param opts { root?: string, prompt?: string }
+function M.picker(opts)
+  opts = opts or {}
+  local ok, pickers = pcall(require, 'telescope.pickers')
+  if not ok then
+    return notify('telescope not available', vim.log.levels.ERROR)
+  end
+  local finders = require 'telescope.finders'
+  local action_state = require 'telescope.actions.state'
+
+  local root = opts.root or M.root()
+  local spec = setup_picker { root = root, prompt_title = 'Semble  ' .. vim.fs.basename(root) }
+  local picker = pickers.new({}, spec)
+
+  local timer = uv.new_timer()
+  local closed = false
+
+  local function render(results)
+    if closed then
+      return
+    end
+    pcall(function()
+      picker:refresh(finders.new_table { results = results, entry_maker = entry_maker(root) }, { reset_prompt = false })
+    end)
+  end
+
+  local function query(text)
+    text = vim.trim(text or '')
+    if text == '' then
+      return render {}
+    end
+    M.search(text, { root = root }, function(err, results)
+      if err then
+        notify('semble: ' .. err, vim.log.levels.ERROR)
+        return
+      end
+      vim.schedule(function()
+        render(results)
+      end)
+    end)
+  end
+
+  local function current_prompt()
+    -- drop telescope's prompt prefix, otherwise it becomes part of the query
+    local ok, text = pcall(function()
+      return picker:_get_prompt()
+    end)
+    if ok and type(text) == 'string' then
+      return text
+    end
+    local bufnr = picker.prompt_bufnr
+    if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+      return ''
+    end
+    local line = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)[1] or ''
+    return (line:gsub('^' .. vim.pesc(picker.prompt_prefix or ''), ''))
+  end
+
+  local function schedule()
+    timer:stop()
+    timer:start(config.debounce, 0, vim.schedule_wrap(function()
+      query(current_prompt())
+    end))
+  end
+
+  M.ensure(root, config.content, function()
+    if not closed then
+      schedule()
+    end
+  end)
+
+  picker:find()
+  local bufnr = picker.prompt_bufnr
+  vim.api.nvim_buf_attach(bufnr, false, {
+    on_lines = function()
+      vim.schedule(schedule)
+    end,
+    on_detach = function()
+      closed = true
+      timer:stop()
+      if not timer:is_closing() then
+        timer:close()
+      end
+    end,
+  })
+
+  if opts.prompt and opts.prompt ~= '' then
+    picker:set_prompt(opts.prompt)
+    schedule()
+  end
+
+  -- <C-r> reindexes the project and re-runs the current query
+  vim.keymap.set('i', '<C-r>', function()
+    state.dirty[key_of(root, config.content)] = true
+    query(current_prompt())
+  end, { buffer = bufnr })
+end
+
+---Static picker for a result list (used by find-related).
+local function results_picker(results, opts)
+  local pickers = require 'telescope.pickers'
+  local finders = require 'telescope.finders'
+  if #results == 0 then
+    return notify(opts.empty or 'no semble results')
+  end
+  local spec = setup_picker { root = opts.root, prompt_title = opts.prompt_title }
+  spec.finder = finders.new_table { results = results, entry_maker = entry_maker(opts.root) }
+  pickers.new({}, spec):find()
+end
+
+---Chunks similar to the cursor location; falls back to the CLI's one-shot
+---`semble search` when the daemon is unavailable.
+---@param opts { root?: string, top_k?: integer }
+function M.related_picker(opts)
+  opts = opts or {}
+  local root = opts.root or M.root()
+  local file = vim.api.nvim_buf_get_name(0)
+  local line = vim.api.nvim_win_get_cursor(0)[1]
+
+  M.related({ root = root, file = file, line = line }, function(err, results)
+    if err then
+      return notify('semble: ' .. err, vim.log.levels.WARN)
+    end
+    vim.schedule(function()
+      results_picker(results, {
+        root = root,
+        prompt_title = ('Semble related: %s:%d'):format(vim.fs.basename(file), line),
+        empty = 'no related chunks found',
+      })
+    end)
+  end)
+end
+
+function M.setup(opts)
+  config = vim.tbl_deep_extend('force', config, opts or {})
+
+  local group = vim.api.nvim_create_augroup('semble', { clear = true })
+  vim.api.nvim_create_autocmd('BufWritePost', {
+    group = group,
+    callback = function(ev)
+      local name = vim.api.nvim_buf_get_name(ev.buf)
+      if name == '' or name:match '^%w+://' then
+        return
+      end
+      local root = M.root(ev.buf)
+      state.dirty[key_of(root, config.content)] = true
+    end,
+  })
+  vim.api.nvim_create_autocmd('VimLeavePre', {
+    group = group,
+    callback = function()
+      stop()
+    end,
+  })
+  vim.api.nvim_create_user_command('SembleRestart', M.restart, { desc = 'Restart the semble index daemon' })
+  vim.api.nvim_create_user_command('SembleSearch', function(ctx)
+    M.picker { prompt = ctx.args ~= '' and ctx.args or nil }
+  end, { nargs = '*', desc = 'Semble semantic code search' })
+  vim.api.nvim_create_user_command('SembleRelated', function()
+    M.related_picker()
+  end, { desc = 'Find code related to the cursor location (semble)' })
+
+  if vim.fn.executable 'semble' == 0 then
+    notify('semble is not installed: `uv tool install semble`', vim.log.levels.WARN)
+  end
+end
+
+return M
