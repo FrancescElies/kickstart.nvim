@@ -23,10 +23,16 @@ import os
 import sys
 import time
 import traceback
+from pathlib import Path
 
 CONTENT_TYPES = ("code", "docs", "config", "all")
 
 _indexes: dict[tuple[str, str], object] = {}
+# (root, content) -> monotonic time of the last mtime walk. A walk is ~20ms on a small
+# repo, so re-checking on every keystroke is wasteful; 1s is well below human latency
+# for external edits (git checkout, another agent writing a file).
+_last_check: dict[tuple[str, str], float] = {}
+_CHECK_INTERVAL_S = float(os.environ.get("SEMBLE_NVIM_CHECK_INTERVAL", "1.0"))
 
 
 def emit(obj: dict) -> None:
@@ -55,6 +61,56 @@ def load_index(root: str, content: str):
     index = SembleIndex.from_path(root, content=types)
     _indexes[key] = index
     return index
+
+
+def index_is_stale(index, root: str) -> bool:
+    """Cheap mtime walk: catches edits made outside the editor (git checkout, other
+    agents). `SembleIndex.from_path` incrementally reindexes from its manifest, so a
+    stale index costs ~100-300ms to refresh, not a full index build.
+
+    Returns True whenever the check cannot be trusted, so callers reload the index
+    rather than serve results that may be out of date.
+    """
+    try:
+        from semble.index.file_walker import walk_files
+        from semble.index.files import FileStatus, get_extensions, get_file_status
+
+        # private, but the only way to see what from_path indexed (mtime + chunk range)
+        manifest = getattr(index, "_manifest", None)
+        if not manifest:
+            return True
+
+        root_path = Path(root)
+        seen: set[str] = set()
+        for file_path in walk_files(root_path, get_extensions(index.content)):
+            stat = file_path.stat()
+            if get_file_status(file_path, stat) is not FileStatus.VALID:
+                continue
+            indexed_path = str(file_path.relative_to(root_path))
+            entry = manifest.get(indexed_path)
+            if entry is None or entry.mtime_ns != stat.st_mtime_ns:
+                return True
+            seen.add(indexed_path)
+        return seen != set(manifest)
+    except Exception:  # noqa: BLE001 - never let the staleness probe break a query
+        log(traceback.format_exc())
+        return True
+
+
+def fresh_index(root: str, content: str):
+    """Index for `root`, reloaded when files changed behind our back."""
+    index = load_index(root, content)
+    key = (root, content)
+    now = time.monotonic()
+    last = _last_check.get(key, 0.0)
+    if now - last < _CHECK_INTERVAL_S:
+        return index, False
+    _last_check[key] = now
+    if index_is_stale(index, root):
+        _indexes.pop(key, None)
+        index = load_index(root, content)
+        return index, True
+    return index, False
 
 
 def serialize(results) -> list[dict]:
@@ -125,17 +181,26 @@ def handle(request: dict) -> dict:
 
     if op == "refresh":
         _indexes.pop((root, content), None)
+        _last_check.pop((root, content), None)
         load_index(root, content)
         return {"ok": True, "results": []}
 
-    index = load_index(root, content)
+    # `auto_refresh=False` skips the mtime walk (used for k tests / very hot loops)
+    if request.get("auto_refresh", True):
+        index, refreshed = fresh_index(root, content)
+    else:
+        index, refreshed = load_index(root, content), False
     top_k = int(request.get("top_k") or 20)
 
     if op == "search":
         query = (request.get("query") or "").strip()
         if not query:
             return {"ok": True, "results": []}
-        return {"ok": True, "results": serialize(index.search(query, top_k=top_k))}
+        return {
+            "ok": True,
+            "refreshed": refreshed,
+            "results": serialize(index.search(query, top_k=top_k)),
+        }
 
     if op == "related":
         seed = seed_chunk(
@@ -143,7 +208,11 @@ def handle(request: dict) -> dict:
         )
         if seed is None:
             return {"ok": False, "error": "nothing to use as a seed at that location"}
-        return {"ok": True, "results": serialize(index.find_related(seed, top_k=top_k))}
+        return {
+            "ok": True,
+            "refreshed": refreshed,
+            "results": serialize(index.find_related(seed, top_k=top_k)),
+        }
 
     return {"ok": False, "error": f"unknown op: {op!r}"}
 

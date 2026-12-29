@@ -22,6 +22,7 @@ local config = {
   top_k = 30,
   content = 'code', -- 'code' | 'docs' | 'config' | 'all'
   debounce = 80,
+  timeout = 60000, -- per request; a cold index build on a big repo can take a while
   prompt_prefix = 'Semble ',
 }
 
@@ -44,6 +45,8 @@ local state = {
   rest = '', -- partial stdout line
   stderr_buf = {},
   dirty = {}, -- root|content -> index needs refresh before the next query
+  cli_busy = false, -- one-shot CLI fallback in flight (no daemon available)
+  cli_next = nil, -- newest query to run once it returns
   on_ready = {},
 }
 
@@ -125,46 +128,63 @@ local function key_of(root, content)
   return root .. '\0' .. (content or config.content)
 end
 
+---Resolve one in-flight request: stop its timeout and hand the reply to its callback.
+local function deliver(id, err, msg)
+  local entry = state.pending[id]
+  if not entry then
+    return
+  end
+  state.pending[id] = nil
+  if entry.timer and not entry.timer:is_closing() then
+    entry.timer:stop()
+    entry.timer:close()
+  end
+  if entry.cb then
+    pcall(entry.cb, err, msg)
+  end
+end
+
 ---Send one request to the daemon; the callback runs when the matching reply arrives.
+---Every request is timed out, so a wedged daemon surfaces as an error instead of
+---leaving the picker silently stuck.
 ---@param request table
 ---@param cb fun(err: string?, response: table?)
 local function rpc(request, cb)
   request.id = state.next_id + 1
   state.next_id = request.id
-  state.pending[request.id] = cb
 
   if not state.ready then
-    table.insert(state.queue, request)
+    table.insert(state.queue, { request = request, cb = cb })
     return
   end
+
+  local timer = uv.new_timer()
+  state.pending[request.id] = { cb = cb, timer = timer }
+  timer:start(config.timeout, 0, vim.schedule_wrap(function()
+    deliver(request.id, ('semble timed out after %d ms'):format(config.timeout))
+  end))
 
   local ok, err = pcall(function()
     state.stdin:write(vim.json.encode(request) .. '\n')
   end)
   if not ok then
-    state.pending[request.id] = nil
-    if cb then
-      cb('semble daemon write failed: ' .. tostring(err))
-    end
+    deliver(request.id, 'semble daemon write failed: ' .. tostring(err))
   end
 end
 
 local function flush_queue()
   local queued = state.queue
   state.queue = {}
-  for _, request in ipairs(queued) do
-    rpc(request, state.pending[request.id])
+  for _, item in ipairs(queued) do
+    rpc(item.request, item.cb)
   end
 end
 
 local function fail_all(err)
-  local pending = state.pending
-  state.pending = {}
+  local ids = vim.tbl_keys(state.pending)
   state.queue = {}
-  for _, cb in pairs(pending) do
-    if cb then
-      pcall(cb, err)
-    end
+  for _, id in ipairs(ids) do
+    deliver(id, err)
   end
 end
 
@@ -196,15 +216,10 @@ local function handle_line(line)
     return
   end
 
-  local cb = state.pending[msg.id]
-  if not cb then
-    return
-  end
-  state.pending[msg.id] = nil
   if msg.ok then
-    cb(nil, msg)
+    deliver(msg.id, nil, msg)
   else
-    cb(msg.error or 'semble error')
+    deliver(msg.id, msg.error or 'semble error')
   end
 end
 
@@ -431,33 +446,60 @@ function M.related(opts, cb)
 end
 
 ---Last-resort search through the CLI (works without a daemon, ~2.4s per call).
+---Only one CLI call runs at a time: in the live picker each keystroke would otherwise
+---pile up 2.4s processes, so the newest query replaces any queued one.
 ---@param query string
 ---@param opts { root?: string, top_k?: integer }
 ---@param cb fun(err: string?, results: SembleResult[])
 function M.cli_search(query, opts, cb)
   opts = opts or {}
   if vim.fn.executable 'semble' == 0 then
-    return cb('semble not installed')
+    return cb 'semble not installed'
   end
+  if state.cli_busy then
+    state.cli_next = { query = query, opts = opts, cb = cb }
+    return
+  end
+  state.cli_busy = true
+
+  local function done(err, results)
+    state.cli_busy = false
+    cb(err, results)
+    local next_query = state.cli_next
+    state.cli_next = nil
+    if next_query then
+      M.cli_search(next_query.query, next_query.opts, next_query.cb)
+    end
+  end
+
   local cmd = { 'semble', 'search', query, opts.root or M.root(), '--top-k', tostring(opts.top_k or config.top_k) }
   vim.system(cmd, { text = true }, function(res)
     vim.schedule(function()
       if res.code ~= 0 then
-        return cb(('semble exited %s: %s'):format(res.code, (res.stderr or ''):gsub('%s+$', '')))
+        return done(('semble exited %s: %s'):format(res.code, (res.stderr or ''):gsub('%s+$', '')))
       end
       local ok, decoded = pcall(vim.json.decode, res.stdout or '')
       if not ok then
-        return cb 'could not parse semble output'
+        return done 'could not parse semble output'
       end
-      cb(nil, decoded.results or {})
+      done(nil, decoded.results or {})
     end)
   end)
 end
 
----Mark the index for `root` stale so the next query reindexes it.
+---Mark every content mode of `root` stale so the next query reindexes it.
+---Marking all modes (not just `config.content`) keeps the flag aligned with the
+---content a picker may have asked for.
+---@param root string
+function M.mark_root_dirty(root)
+  for _, content in ipairs { 'code', 'docs', 'config', 'all' } do
+    state.dirty[key_of(root, content)] = true
+  end
+end
+
+---@param buf integer?
 function M.mark_dirty(buf)
-  local root = M.root(buf)
-  state.dirty[key_of(root, config.content)] = true
+  M.mark_root_dirty(M.root(buf))
 end
 
 function M.restart()
@@ -552,8 +594,14 @@ local function attach_actions(prompt_bufnr)
 
   local function qflist()
     local picker = action_state.get_current_picker(prompt_bufnr)
+    -- get_selection() is a single entry; the multi-select API returns the list
+    local entries = picker:get_multi_selection()
+    if not entries or #entries == 0 then
+      local current = picker:get_selection()
+      entries = current and { current } or {}
+    end
     local items = {}
-    for _, entry in ipairs(picker:get_selection()) do
+    for _, entry in ipairs(entries) do
       if entry.value then
         table.insert(items, { filename = entry.value.file_path, lnum = entry.value.start_line, text = entry.display_name })
       end
@@ -625,6 +673,7 @@ function M.picker(opts)
 
   local timer = uv.new_timer()
   local closed = false
+  local seq = 0 -- query sequence; a slow reply must not overwrite newer results
 
   local function render(results)
     if closed then
@@ -637,10 +686,15 @@ function M.picker(opts)
 
   local function query(text)
     text = vim.trim(text or '')
+    seq = seq + 1
+    local mine = seq
     if text == '' then
       return render {}
     end
     M.search(text, { root = root }, function(err, results)
+      if mine ~= seq or closed then
+        return
+      end
       if err then
         notify('semble: ' .. err, vim.log.levels.ERROR)
         return
@@ -702,7 +756,7 @@ function M.picker(opts)
 
   -- <C-r> reindexes the project and re-runs the current query
   vim.keymap.set('i', '<C-r>', function()
-    state.dirty[key_of(root, config.content)] = true
+    M.mark_root_dirty(root)
     query(current_prompt())
   end, { buffer = bufnr })
 end
@@ -753,8 +807,7 @@ function M.setup(opts)
       if name == '' or name:match '^%w+://' then
         return
       end
-      local root = M.root(ev.buf)
-      state.dirty[key_of(root, config.content)] = true
+      M.mark_root_dirty(M.root(ev.buf))
     end,
   })
   vim.api.nvim_create_autocmd('VimLeavePre', {

@@ -1,3 +1,52 @@
 -- semble: fast semantic code search (https://github.com/MinishLab/semble).
 -- keymaps live in init.lua: <leader>se (live search) and <leader>sE (find related).
 require('custom.semble').setup()
+
+-- ============================================================
+-- PROGRESS / TODO (kept as a comment on purpose: no runtime cost)
+-- ============================================================
+--
+-- Architecture
+--   lua/custom/semble/daemon.py  JSON-lines daemon, keeps a warm `SembleIndex` per
+--                                (root, content) and answers search/related/refresh.
+--   lua/custom/semble/init.lua   spawns/reuses the daemon (uv.spawn), request timeouts,
+--                                live telescope picker, chunk previewer, CLI fallback.
+--   this file                    setup(): staleness on write, user commands.
+--
+-- Why a daemon: one-shot `semble search` costs ~2.4s (interpreter + model load) per
+-- call; a warm query is ~5-10ms, which is what makes live-as-you-type possible.
+--
+-- Done
+--   - live picker: prompt -> debounced (80ms) daemon query, sequence-guarded so a slow
+--     reply cannot overwrite newer results.
+--   - preview renders the returned chunk (no file read); <CR>/<C-s>/<C-v>/<C-t> open,
+--     <C-o>/<C-q> to quickfix (multi-select aware), <C-y> yank location, <C-r> reindex.
+--   - per-request timeout (60s) so a wedged daemon surfaces as an error.
+--   - daemon restart on crash, interpreter candidates: semble shim shebang -> uv tool
+--     venv -> `uv run --with semble`; one-shot CLI fallback, coalesced (one process at
+--     a time, newest query wins).
+--   - staleness: BufWritePost marks dirty (fast path) and the daemon re-walks mtimes at
+--     most once per second (~20ms walk), so git checkout / external agents / another
+--     editor are picked up without a manual refresh. Incremental reindex ~100-300ms.
+--
+-- Missing / next
+--   - content mode: `config.content` is fixed to 'code'; no picker toggle for
+--     docs/config/all and no `:SembleSearch --content docs`.
+--   - first-run feedback: opening the picker in a fresh repo shows an empty list for
+--     ~2s while the index builds; no progress indicator (only failures notify).
+--   - multi-repo: `SembleIndex.merge` and custom.repo-select are unused, so no
+--     cross-repo search.
+--   - preview polish: no line numbers/gutter, no match highlighting, score not
+--     column-aligned, no devicons; preview rendering has never been seen in a real UI
+--     (telescope creates no preview window headless) - eyeball it once.
+--   - :SembleResume and re-entering the related picker with a new query.
+--   - :SembleSavings (one-line wrap of `semble savings`); :help semble; mention
+--     .sembleignore / SEMBLE_* env knobs in the docs.
+--   - orphan daemons: only VimLeavePre stops it (SIGKILL leaks one python process);
+--     consider a pidfile or reusing `semble --http`.
+--   - daemon protocol has no version handshake; a semble upgrade that changes JSON
+--     shape degrades silently.
+--   - tests: verification ran from /tmp (daemon protocol, staleness, picker, quickfix,
+--     CLI coalescing); nothing is committed, no CI.
+--   - daemon.py lives under lua/ (works via debug.getinfo on the module path, but it is
+--     runtimepath-coupled).
