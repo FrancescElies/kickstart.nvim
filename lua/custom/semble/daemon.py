@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """JSON-lines daemon around a warm semble index, for the Neovim integration.
 
-Protocol (one JSON object per line, both directions):
+Protocol (one JSON object per line, both directions), versioned by PROTOCOL:
 
-    -> {"id": 1, "op": "search", "root": "/abs/path", "query": "auth flow", "top_k": 20, "content": "code"}
-    -> {"id": 2, "op": "related", "root": "/abs/path", "file": "src/a.py", "line": 42, "top_k": 20}
-    -> {"id": 3, "op": "refresh", "root": "/abs/path", "content": "code"}
+    -> {"id": 1, "proto": 2, "op": "search", "root": "/abs/path", "query": "auth",
+        "top_k": 20, "content": "code", "auto_refresh": true}
+    -> {"id": 2, "proto": 2, "op": "search", "roots": ["/a", "/b"], "query": "..."}
+    -> {"id": 3, "proto": 2, "op": "related", "root": "/abs", "file": "src/a.py", "line": 42}
+    -> {"id": 4, "proto": 2, "op": "refresh", "root": "/abs/path", "content": "code"}
     -> {"op": "shutdown"}
 
-    <- {"ready": true, "root": "...", "ms": 1234}
-    <- {"id": 1, "ok": true, "results": [{"file_path", "start_line", "end_line", "score", "content", "language"}]}
+    <- {"started": true, "proto": 2, "root": "...", "content": "code"}
+    <- {"ready": true, "proto": 2, "root": "...", "ms": 1234}
+    <- {"id": 1, "ok": true, "refreshed": false, "results": [
+          {"file_path", "abs_path", "root", "start_line", "end_line", "score",
+           "content", "language"}]}
     <- {"id": 1, "ok": false, "error": "..."}
 
 Keeping the process alive avoids paying the ~2.4s CLI startup (interpreter +
-embedding model) on every query: a warm query takes ~5-10ms.
+embedding model) on every query: a warm query takes ~5-10ms. The daemon exits
+when stdin reaches EOF or its parent dies, so a killed editor leaves no orphan behind.
 """
 
 from __future__ import annotations
@@ -21,13 +27,16 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
 
+PROTOCOL = 2
 CONTENT_TYPES = ("code", "docs", "config", "all")
 
 _indexes: dict[tuple[str, str], object] = {}
+_merged: dict[tuple[tuple[str, ...], str], tuple[object, dict[str, str]]] = {}
 # (root, content) -> monotonic time of the last mtime walk. A walk is ~20ms on a small
 # repo, so re-checking on every keystroke is wasteful; 1s is well below human latency
 # for external edits (git checkout, another agent writing a file).
@@ -45,22 +54,57 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
+def watch_parent(interval: float = 2.0) -> None:
+    """Exit when the editor dies, even by SIGKILL.
+
+    The main loop stops on stdin EOF, but a forked child of the editor (LSP server,
+    picker job, ...) can hold the write end of our stdin pipe open, so EOF never
+    arrives and the daemon would linger. Reparenting is the reliable signal.
+    """
+    original = os.getppid()
+    while True:
+        time.sleep(interval)
+        if os.getppid() != original:
+            os._exit(0)
+
+
+def content_types(content: str):
+    from semble import ContentType
+
+    if content == "all":
+        return (ContentType.CODE, ContentType.DOCS, ContentType.CONFIG)
+    return ContentType(content)
+
+
 def load_index(root: str, content: str):
     key = (root, content)
     cached = _indexes.get(key)
     if cached is not None:
         return cached
 
-    from semble import ContentType, SembleIndex
+    from semble import SembleIndex
 
-    if content == "all":
-        types = (ContentType.CODE, ContentType.DOCS, ContentType.CONFIG)
-    else:
-        types = ContentType(content)
-
-    index = SembleIndex.from_path(root, content=types)
+    index = SembleIndex.from_path(root, content=content_types(content))
     _indexes[key] = index
     return index
+
+
+def load_merged(roots: list[str], content: str):
+    """Search several repos as one corpus; result paths are prefixed with the repo name."""
+    from semble import SembleIndex
+
+    key = (tuple(roots), content)
+    cached = _merged.get(key)
+    if cached is not None:
+        return cached
+
+    # merge() takes (source path, index) pairs and derives the label from the source
+    # basename, so pass the roots, not labels; `merged.sources` maps label -> source.
+    pairs = [(root, load_index(root, content)) for root in roots]
+    merged = SembleIndex.merge(pairs)
+    result = (merged, dict(merged.sources))
+    _merged[key] = result
+    return result
 
 
 def index_is_stale(index, root: str) -> bool:
@@ -102,24 +146,43 @@ def fresh_index(root: str, content: str):
     index = load_index(root, content)
     key = (root, content)
     now = time.monotonic()
-    last = _last_check.get(key, 0.0)
-    if now - last < _CHECK_INTERVAL_S:
+    if now - _last_check.get(key, 0.0) < _CHECK_INTERVAL_S:
         return index, False
     _last_check[key] = now
     if index_is_stale(index, root):
         _indexes.pop(key, None)
+        _merged.clear()
         index = load_index(root, content)
         return index, True
     return index, False
 
 
-def serialize(results) -> list[dict]:
+def split_path(file_path: str, root: str, sources: dict[str, str] | None):
+    """Return (repo root, repo-relative path, absolute path) for a chunk path."""
+    if sources:
+        label, _, rest = file_path.partition("/")
+        if label in sources:
+            repo = sources[label]
+            return repo, rest, os.path.join(repo, rest)
+        # merged indexes expose unprefixed paths only when a repo has no label match
+        for repo in sources.values():
+            candidate = os.path.join(repo, file_path)
+            if os.path.exists(candidate):
+                return repo, file_path, candidate
+    return root, file_path, os.path.join(root, file_path)
+
+
+def serialize(results, root: str, sources: dict[str, str] | None = None) -> list[dict]:
     out = []
     for result in results:
         chunk = result.chunk
+        repo, rel, absolute = split_path(chunk.file_path, root, sources)
         out.append(
             {
                 "file_path": chunk.file_path,
+                "abs_path": absolute,
+                "root": repo,
+                "rel_path": rel,
                 "start_line": chunk.start_line,
                 "end_line": chunk.end_line,
                 "score": float(result.score),
@@ -173,24 +236,55 @@ def seed_chunk(index, root: str, path: str, line: int):
 
 def handle(request: dict) -> dict:
     op = request.get("op")
-    root = os.path.expanduser(request.get("root") or os.getcwd())
-    root = os.path.realpath(root)
+    raw_roots = request.get("roots") or [request.get("root") or os.getcwd()]
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in raw_roots]
+    root = roots[0]
     content = request.get("content") or "code"
     if content not in CONTENT_TYPES:
         content = "code"
 
     if op == "refresh":
-        _indexes.pop((root, content), None)
-        _last_check.pop((root, content), None)
-        load_index(root, content)
+        for r in roots:
+            _indexes.pop((r, content), None)
+            _last_check.pop((r, content), None)
+            load_index(r, content)
+        _merged.clear()
         return {"ok": True, "results": []}
 
-    # `auto_refresh=False` skips the mtime walk (used for k tests / very hot loops)
-    if request.get("auto_refresh", True):
+    auto_refresh = request.get("auto_refresh", True)
+    top_k = int(request.get("top_k") or 20)
+
+    if len(roots) > 1:
+        index, sources = load_merged(roots, content)
+        refreshed = False
+        if auto_refresh:
+            for r in roots:
+                key = (r, content)
+                now = time.monotonic()
+                if now - _last_check.get(key, 0.0) < _CHECK_INTERVAL_S:
+                    continue
+                _last_check[key] = now
+                if index_is_stale(_indexes[(r, content)], r):
+                    _indexes.pop(key, None)
+                    refreshed = True
+            if refreshed:
+                _merged.clear()
+                index, sources = load_merged(roots, content)
+        if op == "search":
+            query = (request.get("query") or "").strip()
+            if not query:
+                return {"ok": True, "results": []}
+            return {
+                "ok": True,
+                "refreshed": refreshed,
+                "results": serialize(index.search(query, top_k=top_k), root, sources),
+            }
+        return {"ok": False, "error": f"unsupported op for several roots: {op!r}"}
+
+    if auto_refresh:
         index, refreshed = fresh_index(root, content)
     else:
         index, refreshed = load_index(root, content), False
-    top_k = int(request.get("top_k") or 20)
 
     if op == "search":
         query = (request.get("query") or "").strip()
@@ -199,7 +293,7 @@ def handle(request: dict) -> dict:
         return {
             "ok": True,
             "refreshed": refreshed,
-            "results": serialize(index.search(query, top_k=top_k)),
+            "results": serialize(index.search(query, top_k=top_k), root),
         }
 
     if op == "related":
@@ -211,27 +305,37 @@ def handle(request: dict) -> dict:
         return {
             "ok": True,
             "refreshed": refreshed,
-            "results": serialize(index.find_related(seed, top_k=top_k)),
+            "results": serialize(index.find_related(seed, top_k=top_k), root),
         }
 
     return {"ok": False, "error": f"unknown op: {op!r}"}
 
 
 def main() -> None:
-    # Preload the root passed on the command line so the first query is instant.
-    if len(sys.argv) > 1 and sys.argv[1]:
-        root = os.path.realpath(os.path.expanduser(sys.argv[1]))
-        content = sys.argv[2] if len(sys.argv) > 2 else "code"
+    threading.Thread(target=watch_parent, name="watch-parent", daemon=True).start()
+
+    root = (
+        os.path.realpath(os.path.expanduser(sys.argv[1]))
+        if len(sys.argv) > 1 and sys.argv[1]
+        else None
+    )
+    content = sys.argv[2] if len(sys.argv) > 2 else "code"
+
+    # Ack immediately so the client can tell "spawned" from "cannot spawn"; the index
+    # build below blocks, and the client shows a progress notification meanwhile.
+    if root:
+        emit({"started": True, "proto": PROTOCOL, "root": root, "content": content})
         started = time.time()
         try:
             load_index(root, content)
         except Exception as exc:  # noqa: BLE001 - report to the client, keep serving
             log("preload failed: " + repr(exc))
-            emit({"ready": False, "root": root, "error": repr(exc)})
+            emit({"ready": False, "proto": PROTOCOL, "root": root, "error": repr(exc)})
         else:
             emit(
                 {
                     "ready": True,
+                    "proto": PROTOCOL,
                     "root": root,
                     "content": content,
                     "ms": int((time.time() - started) * 1000),
@@ -252,6 +356,17 @@ def main() -> None:
             break
 
         request_id = request.get("id")
+        proto = request.get("proto")
+        if proto is not None and proto != PROTOCOL:
+            emit(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": f"protocol mismatch: daemon {PROTOCOL}, client {proto} (restart nvim)",
+                }
+            )
+            continue
+
         try:
             response = handle(request)
         except Exception as exc:  # noqa: BLE001 - never let one request kill the daemon

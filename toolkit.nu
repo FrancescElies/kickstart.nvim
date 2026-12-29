@@ -52,3 +52,8 @@ export def bootstrap [] {
         },
     }
 }
+
+# Run the headless specs (currently the semble integration)
+export def test [] {
+    nvim --headless -u init.lua -l tests/semble_spec.lua
+}

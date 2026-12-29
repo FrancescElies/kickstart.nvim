@@ -1,3 +1,11 @@
 kickstart-is	kickstart.txt	/*kickstart-is*
 kickstart-is-not	kickstart.txt	/*kickstart-is-not*
 kickstart.nvim	kickstart.txt	/*kickstart.nvim*
+semble	semble.txt	/*semble*
+semble-commands	semble.txt	/*semble-commands*
+semble-configuration	semble.txt	/*semble-configuration*
+semble-files	semble.txt	/*semble-files*
+semble-mappings	semble.txt	/*semble-mappings*
+semble-picker-mappings	semble.txt	/*semble-picker-mappings*
+semble.nvim	semble.txt	/*semble.nvim*
+semble.txt	semble.txt	/*semble.txt*

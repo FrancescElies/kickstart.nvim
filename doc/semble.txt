@@ -1,0 +1,75 @@
+*semble.txt*  Semble semantic code search                     *semble* *semble.nvim*
+
+Semble (https://github.com/MinishLab/semble) indexes a repository and answers
+natural-language or code queries with just the chunks that match, instead of
+reading whole files. This config runs a small python daemon that keeps the
+index warm, so a query costs ~5-10ms rather than the ~2.4s a one-shot
+`semble search` needs (interpreter + embedding model startup).
+
+Requires the `semble` command: >
+    uv tool install semble
+<
+
+MAPPINGS                                                        *semble-mappings*
+
+<leader>se      Live semantic search. The daemon is queried while you type.
+<leader>sE      Chunks related to the cursor location (find_related).
+
+Inside a semble picker:                            *semble-picker-mappings*
+
+<CR>            Open the chunk (edit).
+<C-s> <C-v> <C-t>
+                Open in split / vsplit / tab.
+<C-o> <C-q>     Send the chosen results (multi-select aware) to the quickfix list.
+<C-y>           Yank "<abs-path>:<line>".
+<C-n>           Hop: chunks related to the selected chunk.
+<C-r>           Reindex the project and re-run the query.
+<C-g>           Cycle content mode: code -> docs -> config -> all.
+<C-d>           Toggle docs vs code.
+
+COMMANDS                                                        *semble-commands*
+
+:SembleSearch [--content=<code|docs|config|all>] [--roots=<a,b>] [query]
+                Open the live picker, optionally with a starting query, content
+                mode, or several roots to search as one corpus. `--roots` can
+                point at other repositories; result paths are then prefixed with
+                the repo name.
+:SembleRelated  Chunks related to the cursor location.
+:SembleResume   Reopen the last live picker with its query and content mode.
+:SembleSavings  Token-savings report for semble searches (scratch buffer).
+:SembleRestart  Kill and respawn the index daemon.
+:SembleStop     Stop the daemon (the next query starts it again).
+
+CONFIGURATION                                                *semble-configuration*
+
+Call `setup()` (already done in lua/custom/plugins/semble.lua) with any of: >
+    require('custom.semble').setup {
+      top_k = 30,              -- results per query
+      content = 'code',        -- default content mode
+      roots = nil,             -- extra roots for every picker, e.g. { '~/src/a' }
+      debounce = 80,           -- ms between keystroke and query
+      timeout = 60000,         -- per request, a cold index build can be slow
+      icons = true,            -- devicons in results (needs a nerd font)
+      progress_notify = true,  -- notify while a first index builds
+    }
+<
+Environment variables honoured by the daemon:
+  `SEMBLE_NVIM_CHECK_INTERVAL`  seconds between mtime walks (default 1.0) used
+                                to notice edits made outside nvim.
+  `SEMBLE_MAX_FILE_BYTES`, `SEMBLE_INDEX_WORKERS`, `SEMBLE_CACHE_LOCATION`,
+  `SEMBLE_MODEL_NAME` are passed straight through to semble; see its docs.
+
+Index contents are controlled by `.gitignore` plus an optional `.sembleignore`
+(gitignore syntax). Extensions semble would skip can be force-included with a
+`!` pattern, e.g. `!*.proto` in `.sembleignore`.
+
+FILES                                                              *semble-files*
+
+lua/custom/semble/init.lua   Lua client: daemon lifecycle, picker, previewer.
+lua/custom/semble/daemon.py  JSON-lines daemon around a warm SembleIndex.
+lua/custom/plugins/semble.lua setup() call plus a progress/TODO note.
+tests/semble_spec.lua        Headless spec: >
+    nvim --headless -u init.lua -l tests/semble_spec.lua
+<
+
+ vim:tw=78:ts=8:ft=help:norl:

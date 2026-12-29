@@ -1,52 +1,54 @@
 -- semble: fast semantic code search (https://github.com/MinishLab/semble).
 -- keymaps live in init.lua: <leader>se (live search) and <leader>sE (find related).
+-- User docs: :help semble
 require('custom.semble').setup()
 
 -- ============================================================
--- PROGRESS / TODO (kept as a comment on purpose: no runtime cost)
+-- PROGRESS NOTE (kept as a comment on purpose: no runtime cost)
 -- ============================================================
 --
 -- Architecture
---   lua/custom/semble/daemon.py  JSON-lines daemon, keeps a warm `SembleIndex` per
---                                (root, content) and answers search/related/refresh.
---   lua/custom/semble/init.lua   spawns/reuses the daemon (uv.spawn), request timeouts,
---                                live telescope picker, chunk previewer, CLI fallback.
+--   lua/custom/semble/daemon.py  JSON-lines daemon (protocol 2): warm `SembleIndex`
+--                                per (root, content), merged indexes for multi-root
+--                                searches, search/related/refresh ops.
+--   lua/custom/semble/init.lua   daemon lifecycle (uv.spawn), rpc + timeouts, live
+--                                telescope picker, chunk previewer, CLI fallback.
 --   this file                    setup(): staleness on write, user commands.
+--   doc/semble.txt, :help semble user-facing docs (mappings, commands, config).
+--   tests/semble_spec.lua        35 headless checks, `toolkit.nu test` runs them.
 --
 -- Why a daemon: one-shot `semble search` costs ~2.4s (interpreter + model load) per
 -- call; a warm query is ~5-10ms, which is what makes live-as-you-type possible.
 --
 -- Done
---   - live picker: prompt -> debounced (80ms) daemon query, sequence-guarded so a slow
---     reply cannot overwrite newer results.
---   - preview renders the returned chunk (no file read); <CR>/<C-s>/<C-v>/<C-t> open,
---     <C-o>/<C-q> to quickfix (multi-select aware), <C-y> yank location, <C-r> reindex.
---   - per-request timeout (60s) so a wedged daemon surfaces as an error.
---   - daemon restart on crash, interpreter candidates: semble shim shebang -> uv tool
---     venv -> `uv run --with semble`; one-shot CLI fallback, coalesced (one process at
---     a time, newest query wins).
---   - staleness: BufWritePost marks dirty (fast path) and the daemon re-walks mtimes at
---     most once per second (~20ms walk), so git checkout / external agents / another
---     editor are picked up without a manual refresh. Incremental reindex ~100-300ms.
+--   - live picker: prompt -> debounced (80ms) daemon query, sequence-guarded so a
+--     slow reply cannot overwrite newer results; empty prompt clears the list.
+--   - content modes: config.content default, `<C-g>` cycles code/docs/config/all,
+--     `<C-d>` toggles docs, `:SembleSearch --content=docs`, all also honoured by the
+--     CLI fallback.
+--   - multi-repo: `--roots=a,b` or config.roots searches several repos as one corpus
+--     via SembleIndex.merge; results carry root/rel_path/abs_path so labels resolve.
+--   - preview: renders the chunk (no file read), real file line numbers via a folded
+--     blank prefix, query words highlighted with Search; devicons in results.
+--   - actions: <CR>/<C-s>/<C-v>/<C-t> open, <C-o>/<C-q> quickfix (multi-select aware),
+--     <C-y> yank path:line, <C-n> hop to related chunks, <C-r> reindex.
+--   - resilience: per-request timeout (60s), daemon restart on crash, interpreter
+--     candidates (semble shim shebang -> uv tool venv -> `uv run --with semble`),
+--     protocol handshake (client 2 / daemon 2 -> loud error on mismatch), one-shot CLI
+--     fallback coalesced to one process with newest-query-wins.
+--   - staleness: BufWritePost marks dirty (fast path); the daemon also re-walks mtimes
+--     at most once per second (~20ms), so git checkout / external agents are picked up
+--     without a manual refresh (incremental reindex ~100-300ms).
+--   - no orphans: the daemon exits on stdin EOF *and* when reparented, which covers a
+--     SIGKILLed editor whose forked children still hold the stdin pipe.
+--   - first-run feedback: one notification per root while its index builds.
+--   - extra commands: :SembleResume, :SembleSavings, :SembleRestart, :SembleStop.
 --
--- Missing / next
---   - content mode: `config.content` is fixed to 'code'; no picker toggle for
---     docs/config/all and no `:SembleSearch --content docs`.
---   - first-run feedback: opening the picker in a fresh repo shows an empty list for
---     ~2s while the index builds; no progress indicator (only failures notify).
---   - multi-repo: `SembleIndex.merge` and custom.repo-select are unused, so no
---     cross-repo search.
---   - preview polish: no line numbers/gutter, no match highlighting, score not
---     column-aligned, no devicons; preview rendering has never been seen in a real UI
---     (telescope creates no preview window headless) - eyeball it once.
---   - :SembleResume and re-entering the related picker with a new query.
---   - :SembleSavings (one-line wrap of `semble savings`); :help semble; mention
---     .sembleignore / SEMBLE_* env knobs in the docs.
---   - orphan daemons: only VimLeavePre stops it (SIGKILL leaks one python process);
---     consider a pidfile or reusing `semble --http`.
---   - daemon protocol has no version handshake; a semble upgrade that changes JSON
---     shape degrades silently.
---   - tests: verification ran from /tmp (daemon protocol, staleness, picker, quickfix,
---     CLI coalescing); nothing is committed, no CI.
---   - daemon.py lives under lua/ (works via debug.getinfo on the module path, but it is
---     runtimepath-coupled).
+-- Left
+--   - preview rendering has still never been seen in a real UI (telescope creates no
+--     preview window headless); the spec covers the data path, not the pixels.
+--   - daemon.py lives under lua/ and is located via debug.getinfo on the module path;
+--     that couples it to runtimepath layout.
+--   - no CI: `toolkit.nu test` is manual, and it needs `semble` installed plus network
+--     for the first model download.
+--   - `semble install` (MCP/AGENTS.md integration) is not wired up; this is nvim-only.

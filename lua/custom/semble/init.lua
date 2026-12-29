@@ -4,14 +4,22 @@
 ---
 ---   require('custom.semble').picker()          -- live search (drives <leader>se)
 ---   require('custom.semble').related_picker()  -- chunks similar to the cursor location (<leader>sE)
+---   require('custom.semble').resume()          -- reopen the last live picker
 ---
 --- Falls back to one-shot `semble search` when the daemon cannot be started.
+---
+--- Pickers: <CR>/<C-s>/<C-v>/<C-t> open, <C-o>/<C-q> to quickfix, <C-y> yank,
+--- <C-n> hop to chunks related to the selection, <C-r> reindex, <C-g> cycle content mode
+--- (code/docs/config/all), <C-d> docs-only quick toggle.
 local M = {}
 
 local uv = vim.uv or vim.loop
 
 ---@class SembleResult
----@field file_path string
+---@field file_path string repo-relative, prefixed with the repo label for multi-repo searches
+---@field abs_path string
+---@field root string repo root the chunk came from
+---@field rel_path string path relative to `root`
 ---@field start_line integer
 ---@field end_line integer
 ---@field score number
@@ -21,9 +29,14 @@ local uv = vim.uv or vim.loop
 local config = {
   top_k = 30,
   content = 'code', -- 'code' | 'docs' | 'config' | 'all'
+  contents = { 'code', 'docs', 'config', 'all' }, -- <C-g> cycle order
+  roots = nil, -- extra search roots; nil means "just the current project"
   debounce = 80,
   timeout = 60000, -- per request; a cold index build on a big repo can take a while
   prompt_prefix = 'Semble ',
+  proto = 2, -- daemon protocol this client speaks
+  icons = true,
+  progress_notify = true, -- one notice per root while its first index builds
 }
 
 local state = {
@@ -38,6 +51,7 @@ local state = {
   root = nil,
   content = nil,
   ready = false,
+  proto = nil, -- protocol reported by the running daemon
   broken = nil, -- error string once every candidate failed
   pending = {},
   queue = {},
@@ -48,6 +62,9 @@ local state = {
   cli_busy = false, -- one-shot CLI fallback in flight (no daemon available)
   cli_next = nil, -- newest query to run once it returns
   on_ready = {},
+  indexing = {}, -- root -> "indexing" notification is up
+  preview_query = nil, -- query to highlight in the preview
+  last = nil, -- { query, content, roots } for resume()
 }
 
 local function notify(msg, level)
@@ -92,8 +109,7 @@ local function python_candidates()
     local head = read_head(shim, 512) or ''
     local shebang = head:match '^#!([^\n]+)'
     if shebang then
-      local argv = vim.split(shebang, '%s+', { trimempty = true })
-      add(argv)
+      add(vim.split(shebang, '%s+', { trimempty = true }))
     end
   end
 
@@ -146,11 +162,13 @@ end
 
 ---Send one request to the daemon; the callback runs when the matching reply arrives.
 ---Every request is timed out, so a wedged daemon surfaces as an error instead of
----leaving the picker silently stuck.
+---leaving the picker silently stuck. Requests carry the protocol version so a stale
+---daemon (after a semble/config upgrade) fails loudly rather than misparsing replies.
 ---@param request table
 ---@param cb fun(err: string?, response: table?)
 local function rpc(request, cb)
   request.id = state.next_id + 1
+  request.proto = config.proto
   state.next_id = request.id
 
   if not state.ready then
@@ -188,6 +206,20 @@ local function fail_all(err)
   end
 end
 
+local function check_proto(msg)
+  if msg.proto == nil or msg.proto == config.proto then
+    return true
+  end
+  if state.proto ~= msg.proto then
+    state.proto = msg.proto
+    notify(
+      ('semble daemon speaks protocol %s, this config speaks %s; run :SembleRestart'):format(msg.proto, config.proto),
+      vim.log.levels.ERROR
+    )
+  end
+  return false
+end
+
 local function handle_line(line)
   if line == '' then
     return
@@ -197,19 +229,28 @@ local function handle_line(line)
     return
   end
 
+  if msg.started then
+    check_proto(msg)
+    return
+  end
+
   if msg.ready ~= nil then
+    if not check_proto(msg) then
+      return
+    end
     if msg.ready then
       state.ready = true
-      if not msg.error then
-        vim.schedule(function()
-          local hooks = state.on_ready
-          state.on_ready = {}
-          for _, fn in ipairs(hooks) do
-            pcall(fn)
-          end
-          flush_queue()
-        end)
+      if state.indexing[msg.root or ''] then
+        state.indexing[msg.root or ''] = nil
       end
+      vim.schedule(function()
+        local hooks = state.on_ready
+        state.on_ready = {}
+        for _, fn in ipairs(hooks) do
+          pcall(fn)
+        end
+        flush_queue()
+      end)
     elseif msg.error then
       notify(('semble could not index %s: %s'):format(msg.root, msg.error), vim.log.levels.ERROR)
     end
@@ -242,9 +283,11 @@ end
 local function stop()
   state.generation = state.generation + 1
   state.ready = false
+  state.proto = nil
   state.queue = {}
   state.rest = ''
   state.stderr_buf = {}
+  state.indexing = {}
   if state.proc then
     pcall(function()
       state.proc:kill(15)
@@ -284,6 +327,11 @@ local function spawn(root, content)
 
   local exe, args = argv[1], vim.list_slice(argv, 2)
   vim.list_extend(args, { script, root, content })
+
+  if config.progress_notify and not state.indexing[root] then
+    state.indexing[root] = true
+    notify(('indexing %s…'):format(root))
+  end
 
   local stdin, stdout, stderr = uv.new_pipe(false), uv.new_pipe(false), uv.new_pipe(false)
   local generation = state.generation
@@ -393,29 +441,42 @@ function M.root(buf)
   return root or vim.fn.getcwd()
 end
 
----Search `root` for `query`. Runs `refresh` first when the index is known to be stale.
+---Search one or more roots for `query`. Runs `refresh` first when the index is known
+---to be stale.
 ---@param query string
----@param opts { root?: string, content?: string, top_k?: integer, refresh?: boolean }
+---@param opts { root?: string, roots?: string[], content?: string, top_k?: integer, refresh?: boolean }
 ---@param cb fun(err: string?, results: SembleResult[])
 function M.search(query, opts, cb)
   opts = opts or {}
-  local root = opts.root or M.root()
+  local roots = opts.roots
+  if not roots or #roots == 0 then
+    roots = { opts.root or M.root() }
+  end
   local content = opts.content or config.content
-  local k = key_of(root, content)
+  local primary = roots[1]
+  local k = key_of(primary, content)
+  local top_k = opts.top_k or config.top_k
 
   local function run()
-    rpc({ op = 'search', root = root, query = query, content = content, top_k = opts.top_k or config.top_k }, function(err, msg)
+    rpc({
+      op = 'search',
+      root = primary,
+      roots = #roots > 1 and roots or nil,
+      query = query,
+      content = content,
+      top_k = top_k,
+    }, function(err, msg)
       cb(err, (msg and msg.results) or {})
     end)
   end
 
-  if not M.ensure(root, content) then
-    return M.cli_search(query, { root = root, top_k = opts.top_k }, cb)
+  if not M.ensure(primary, content) then
+    return M.cli_search(query, { root = primary, roots = roots, content = content, top_k = top_k }, cb)
   end
 
   if state.dirty[k] or opts.refresh then
     state.dirty[k] = nil
-    rpc({ op = 'refresh', root = root, content = content }, function(err)
+    rpc({ op = 'refresh', root = primary, roots = #roots > 1 and roots or nil, content = content }, function(err)
       if err then
         return cb(err)
       end
@@ -449,7 +510,7 @@ end
 ---Only one CLI call runs at a time: in the live picker each keystroke would otherwise
 ---pile up 2.4s processes, so the newest query replaces any queued one.
 ---@param query string
----@param opts { root?: string, top_k?: integer }
+---@param opts { root?: string, roots?: string[], content?: string, top_k?: integer }
 ---@param cb fun(err: string?, results: SembleResult[])
 function M.cli_search(query, opts, cb)
   opts = opts or {}
@@ -472,7 +533,14 @@ function M.cli_search(query, opts, cb)
     end
   end
 
-  local cmd = { 'semble', 'search', query, opts.root or M.root(), '--top-k', tostring(opts.top_k or config.top_k) }
+  local roots = opts.roots or { opts.root or M.root() }
+  local cmd = { 'semble', 'search', query }
+  vim.list_extend(cmd, roots)
+  vim.list_extend(cmd, { '--top-k', tostring(opts.top_k or config.top_k) })
+  if (opts.content or config.content) ~= 'code' then
+    vim.list_extend(cmd, { '--content', opts.content or config.content })
+  end
+
   vim.system(cmd, { text = true }, function(res)
     vim.schedule(function()
       if res.code ~= 0 then
@@ -482,7 +550,15 @@ function M.cli_search(query, opts, cb)
       if not ok then
         return done 'could not parse semble output'
       end
-      done(nil, decoded.results or {})
+      local results = decoded.results or {}
+      -- the CLI does not report absolute paths; single-root searches can resolve them
+      for _, result in ipairs(results) do
+        local repo = (decoded.repos and decoded.repos[vim.split(result.file_path, '/')[1]]) or roots[1]
+        result.root = repo
+        result.rel_path = result.rel_path or result.file_path
+        result.abs_path = vim.fs.joinpath(repo, result.rel_path)
+      end
+      done(nil, results)
     end)
   end)
 end
@@ -492,7 +568,7 @@ end
 ---content a picker may have asked for.
 ---@param root string
 function M.mark_root_dirty(root)
-  for _, content in ipairs { 'code', 'docs', 'config', 'all' } do
+  for _, content in ipairs(config.contents) do
     state.dirty[key_of(root, content)] = true
   end
 end
@@ -519,24 +595,71 @@ function M.stop()
   stop()
 end
 
+---Show text in a scratch buffer (used for `semble savings` and friends).
+---@param title string
+---@param text string
+function M.show_output(title, text)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, '\n', { plain = true }))
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.cmd.vsplit()
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_buf_set_name(buf, title)
+  vim.bo[buf].modified = false
+end
+
+---`semble savings`: token-savings report, straight from the CLI (no daemon needed).
+function M.savings()
+  if vim.fn.executable 'semble' == 0 then
+    return notify('semble is not installed: `uv tool install semble`', vim.log.levels.WARN)
+  end
+  vim.system({ 'semble', 'savings' }, { text = true }, function(res)
+    vim.schedule(function()
+      local text = res.stdout or ''
+      if res.code ~= 0 then
+        text = text .. (res.stderr or '')
+      end
+      if vim.trim(text) == '' then
+        text = 'no semble usage recorded yet'
+      end
+      M.show_output('semble://savings', text)
+    end)
+  end)
+end
+
 local function filetype_for(result)
-  return vim.filetype.match { filename = result.file_path } or ''
+  return vim.filetype.match { filename = result.rel_path or result.file_path } or ''
+end
+
+---@param result SembleResult
+---@return string
+local function result_path(result)
+  return result.abs_path or vim.fs.joinpath(result.root or M.root(), result.rel_path or result.file_path)
 end
 
 ---Telescope entry for a semble result.
-local function entry_maker(root)
+---@param opts { root?: string }
+local function entry_maker(opts)
+  local devicons = config.icons and select(2, pcall(require, 'nvim-web-devicons')) or nil
   return function(result)
+    local name = result.rel_path or result.file_path
     local location = ('%s:%d-%d'):format(result.file_path, result.start_line, result.end_line)
+    local icon = ''
+    if devicons then
+      local ok, glyph = pcall(devicons.get_icon, vim.fs.basename(name))
+      if ok and glyph then
+        icon = glyph .. ' '
+      end
+    end
     return {
       value = result,
-      content = result.content,
-      display = function(entry)
-        return ('%s  %.3f'):format(entry.display_name, entry.value.score)
-      end,
       display_name = location,
-      ordinal = location .. ' ' .. result.content,
-      path = vim.fs.joinpath(root, result.file_path),
-      filename = result.file_path,
+      display = function(entry)
+        return ('%s%-64s %6.3f'):format(icon, entry.display_name, entry.value.score)
+      end,
+      ordinal = location,
+      path = result_path(result),
+      filename = name,
       lnum = result.start_line,
       score = result.score,
     }
@@ -544,13 +667,68 @@ local function entry_maker(root)
 end
 
 ---Render the chunk itself: it is exactly the matched region, so no file read is needed.
+---Blank lines are prepended and folded so the window's line-number column shows the
+---real file line numbers, and query words are highlighted in place.
+local preview_ns = vim.api.nvim_create_namespace 'semble-preview'
 local function define_preview(self, entry)
   local buf = self.state.bufnr
   local value = entry.value or {}
   local lines = vim.split(value.content or '', '\n', { plain = true })
+  local start = value.start_line or 1
+
   vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  if start > 1 and start < 10000 then
+    local padded = {}
+    for i = 1, start - 1 do
+      padded[i] = ''
+    end
+    vim.list_extend(padded, lines)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, padded)
+  else
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    start = 1
+  end
   vim.bo[buf].filetype = filetype_for(value)
+  vim.api.nvim_buf_clear_namespace(buf, preview_ns, 0, -1)
+
+  local win = self.state.winid
+  if win and vim.api.nvim_win_is_valid(win) then
+    vim.wo[win].number = true
+    vim.wo[win].relativenumber = false
+    vim.wo[win].foldenable = false
+  end
+  if start > 1 and vim.api.nvim_buf_line_count(buf) >= start then
+    vim.api.nvim_buf_call(buf, function()
+      vim.wo.foldmethod = 'manual'
+      vim.wo.foldenable = true
+      vim.cmd(('silent! 1,%dfold'):format(start - 1))
+      vim.cmd 'silent! normal! zM'
+    end)
+  end
+
+  local query = state.preview_query
+  local words = {}
+  if query and query ~= '' then
+    for _, word in ipairs(vim.split(query, '%s+', { trimempty = true })) do
+      if #word > 2 then
+        words[#words + 1] = word
+      end
+    end
+  end
+  for i, line in ipairs(lines) do
+    local rownr = start + i - 2
+    for _, word in ipairs(words) do
+      local from = 1
+      while true do
+        local s, e = line:find(vim.pesc(word), from, true)
+        if not s then
+          break
+        end
+        vim.api.nvim_buf_add_highlight(buf, preview_ns, 'Search', rownr, s - 1, e)
+        from = e + 1
+      end
+    end
+  end
   vim.bo[buf].modifiable = false
 end
 
@@ -564,21 +742,20 @@ local function previewer()
   }
 end
 
+---@param entry table
+---@param mode 'edit'|'split'|'vsplit'|'tab'
 local function open(entry, mode)
-  local cmd = 'edit'
-  if mode == 'split' then
-    cmd = 'split'
-  elseif mode == 'vsplit' then
-    cmd = 'vsplit'
-  elseif mode == 'tab' then
-    cmd = 'tabedit'
-  end
-  vim.cmd(cmd .. ' ' .. vim.fn.fnameescape(entry.value.file_path))
-  vim.api.nvim_win_set_cursor(0, { math.min(entry.value.start_line, vim.api.nvim_buf_line_count(0)), 0 })
+  local cmd = ({ edit = 'edit', split = 'split', vsplit = 'vsplit', tab = 'tabedit' })[mode] or 'edit'
+  vim.cmd(cmd .. ' ' .. vim.fn.fnameescape(result_path(entry.value)))
+  local lnum = math.min(entry.value.start_line or 1, vim.api.nvim_buf_line_count(0))
+  vim.api.nvim_win_set_cursor(0, { lnum, 0 })
   vim.cmd 'normal! zz'
 end
 
-local function attach_actions(prompt_bufnr)
+---@param prompt_bufnr integer
+---@param opts { root?: string, content?: string }
+local function attach_actions(prompt_bufnr, opts)
+  opts = opts or {}
   local actions = require 'telescope.actions'
   local action_state = require 'telescope.actions.state'
 
@@ -603,7 +780,7 @@ local function attach_actions(prompt_bufnr)
     local items = {}
     for _, entry in ipairs(entries) do
       if entry.value then
-        table.insert(items, { filename = entry.value.file_path, lnum = entry.value.start_line, text = entry.display_name })
+        table.insert(items, { filename = result_path(entry.value), lnum = entry.value.start_line, text = entry.display_name })
       end
     end
     if #items == 0 then
@@ -617,9 +794,25 @@ local function attach_actions(prompt_bufnr)
   local function yank()
     local entry = action_state.get_selected_entry()
     if entry then
-      vim.fn.setreg('+', entry.display_name)
-      notify('yanked ' .. entry.display_name)
+      local text = ('%s:%d'):format(result_path(entry.value), entry.value.start_line)
+      vim.fn.setreg('+', text)
+      notify('yanked ' .. text)
     end
+  end
+
+  -- semantic hop: chunks related to the selected result, keeping the same content mode
+  local function hop()
+    local entry = action_state.get_selected_entry()
+    if not entry then
+      return
+    end
+    actions.close(prompt_bufnr)
+    M.related_picker {
+      root = entry.value.root or opts.root,
+      file = result_path(entry.value),
+      line = entry.value.start_line,
+      content = opts.content,
+    }
   end
 
   return {
@@ -630,9 +823,11 @@ local function attach_actions(prompt_bufnr)
     ['<C-q>'] = qflist,
     ['<C-o>'] = qflist,
     ['<C-y>'] = yank,
+    ['<C-n>'] = hop,
   }
 end
 
+---@param opts { root?: string, content?: string, prompt_title?: string, query?: string }
 local function setup_picker(opts)
   return {
     prompt_title = opts.prompt_title or 'Semble (semantic code search)',
@@ -640,24 +835,31 @@ local function setup_picker(opts)
     results_title = 'Semble',
     sorter = require('telescope.sorters').empty(),
     previewer = previewer(),
-    finder = require('telescope.finders').new_table { results = {}, entry_maker = entry_maker(opts.root) },
+    finder = require('telescope.finders').new_table { results = {}, entry_maker = entry_maker(opts) },
     attach_mappings = function(prompt_bufnr)
-      local maps = attach_actions(prompt_bufnr)
+      local maps = attach_actions(prompt_bufnr, opts)
       require('telescope.actions').select_default:replace(function()
         maps['<CR>']()
       end)
       for lhs, rhs in pairs(maps) do
-        vim.keymap.set('i', lhs, function()
-          rhs()
-        end, { buffer = prompt_bufnr })
+        vim.keymap.set('i', lhs, rhs, { buffer = prompt_bufnr })
       end
       return true
     end,
   }
 end
 
+---Title for a picker: repo name (or "N repos") plus the content mode.
+---@param roots string[]
+---@param content string
+---@return string
+local function picker_label(roots, content)
+  local where = #roots == 1 and vim.fs.basename(roots[1]) or ('%d repos'):format(#roots)
+  return ('Semble %s [%s]'):format(where, content)
+end
+
 ---Live picker: every keystroke in the prompt re-queries the warm daemon.
----@param opts { root?: string, prompt?: string }
+---@param opts { root?: string, roots?: string[], content?: string, prompt?: string }
 function M.picker(opts)
   opts = opts or {}
   local ok, pickers = pcall(require, 'telescope.pickers')
@@ -667,8 +869,17 @@ function M.picker(opts)
   local finders = require 'telescope.finders'
   local action_state = require 'telescope.actions.state'
 
-  local root = opts.root or M.root()
-  local spec = setup_picker { root = root, prompt_title = 'Semble  ' .. vim.fs.basename(root) }
+  local roots = opts.roots or config.roots
+  if not roots or #roots == 0 then
+    roots = { opts.root or M.root() }
+  end
+  for i, root in ipairs(roots) do
+    roots[i] = (vim.fn.fnamemodify(root, ':p')):gsub('/$', '')
+  end
+
+  local content = opts.content or config.content
+  local root = roots[1]
+  local spec = setup_picker { root = root, content = content, prompt_title = picker_label(roots, content) }
   local picker = pickers.new({}, spec)
 
   local timer = uv.new_timer()
@@ -680,7 +891,7 @@ function M.picker(opts)
       return
     end
     pcall(function()
-      picker:refresh(finders.new_table { results = results, entry_maker = entry_maker(root) }, { reset_prompt = false })
+      picker:refresh(finders.new_table { results = results, entry_maker = entry_maker { root = root } }, { reset_prompt = false })
     end)
   end
 
@@ -688,10 +899,12 @@ function M.picker(opts)
     text = vim.trim(text or '')
     seq = seq + 1
     local mine = seq
+    state.preview_query = text
     if text == '' then
       return render {}
     end
-    M.search(text, { root = root }, function(err, results)
+    state.last = { query = text, content = content, roots = roots }
+    M.search(text, { roots = roots, content = content }, function(err, results)
       if mine ~= seq or closed then
         return
       end
@@ -707,10 +920,10 @@ function M.picker(opts)
 
   local function current_prompt()
     -- drop telescope's prompt prefix, otherwise it becomes part of the query
-    local ok, text = pcall(function()
+    local got, text = pcall(function()
       return picker:_get_prompt()
     end)
-    if ok and type(text) == 'string' then
+    if got and type(text) == 'string' then
       return text
     end
     local bufnr = picker.prompt_bufnr
@@ -728,7 +941,33 @@ function M.picker(opts)
     end))
   end
 
-  M.ensure(root, config.content, function()
+  local function set_content(next_content)
+    content = next_content
+    state.last.content = content
+    pcall(function()
+      picker:change_prompt_prefix(('%s[%s] '):format(config.prompt_prefix, content))
+    end)
+    local label = picker_label(roots, content)
+    picker.prompt_title = label
+    pcall(function()
+      picker.layout.prompt.border:change_title(label)
+    end)
+    M.mark_root_dirty(root)
+    query(current_prompt())
+  end
+
+  local function cycle_content(step)
+    local index = 1
+    for i, name in ipairs(config.contents) do
+      if name == content then
+        index = i
+      end
+    end
+    local next_index = ((index - 1 + step) % #config.contents) + 1
+    set_content(config.contents[next_index])
+  end
+
+  M.ensure(root, content, function()
     if not closed then
       schedule()
     end
@@ -749,51 +988,94 @@ function M.picker(opts)
     end,
   })
 
+  -- picker-local keys that need the closure state (content mode, reindex)
+  vim.keymap.set('i', '<C-g>', function()
+    cycle_content(1)
+  end, { buffer = bufnr, desc = 'semble: next content mode' })
+  vim.keymap.set('i', '<C-d>', function()
+    set_content(content == 'docs' and 'code' or 'docs')
+  end, { buffer = bufnr, desc = 'semble: toggle docs' })
+  vim.keymap.set('i', '<C-r>', function()
+    for _, r in ipairs(roots) do
+      M.mark_root_dirty(r)
+    end
+    query(current_prompt())
+  end, { buffer = bufnr, desc = 'semble: reindex' })
+
   if opts.prompt and opts.prompt ~= '' then
     picker:set_prompt(opts.prompt)
     schedule()
   end
-
-  -- <C-r> reindexes the project and re-runs the current query
-  vim.keymap.set('i', '<C-r>', function()
-    M.mark_root_dirty(root)
-    query(current_prompt())
-  end, { buffer = bufnr })
 end
 
 ---Static picker for a result list (used by find-related).
+---@param results SembleResult[]
+---@param opts { root?: string, content?: string, prompt_title?: string, empty?: string }
 local function results_picker(results, opts)
   local pickers = require 'telescope.pickers'
   local finders = require 'telescope.finders'
   if #results == 0 then
     return notify(opts.empty or 'no semble results')
   end
-  local spec = setup_picker { root = opts.root, prompt_title = opts.prompt_title }
-  spec.finder = finders.new_table { results = results, entry_maker = entry_maker(opts.root) }
+  local spec = setup_picker { root = opts.root, content = opts.content, prompt_title = opts.prompt_title }
+  spec.finder = finders.new_table { results = results, entry_maker = entry_maker(opts) }
   pickers.new({}, spec):find()
 end
 
----Chunks similar to the cursor location; falls back to the CLI's one-shot
----`semble search` when the daemon is unavailable.
----@param opts { root?: string, top_k?: integer }
+---Chunks similar to a location (the cursor by default); `<C-n>` in the results hops
+---again from the selected chunk.
+---@param opts { root?: string, file?: string, line?: integer, content?: string, top_k?: integer }
 function M.related_picker(opts)
   opts = opts or {}
   local root = opts.root or M.root()
-  local file = vim.api.nvim_buf_get_name(0)
-  local line = vim.api.nvim_win_get_cursor(0)[1]
+  local file = opts.file or vim.api.nvim_buf_get_name(0)
+  local line = opts.line or vim.api.nvim_win_get_cursor(0)[1]
+  local content = opts.content or config.content
+  local label = ('%s:%d'):format(vim.fs.basename(file), line)
 
-  M.related({ root = root, file = file, line = line }, function(err, results)
+  M.related({ root = root, file = file, line = line, content = content }, function(err, results)
     if err then
       return notify('semble: ' .. err, vim.log.levels.WARN)
     end
     vim.schedule(function()
       results_picker(results, {
         root = root,
-        prompt_title = ('Semble related: %s:%d'):format(vim.fs.basename(file), line),
-        empty = 'no related chunks found',
+        content = content,
+        prompt_title = ('Semble related: %s [%s]'):format(label, content),
+        empty = ('no chunks related to %s'):format(label),
       })
     end)
   end)
+end
+
+---Reopen the last live picker with its query and content mode.
+function M.resume()
+  local last = state.last
+  if not last or last.query == '' then
+    return notify('semble: nothing to resume yet')
+  end
+  M.picker { roots = last.roots, content = last.content, prompt = last.query }
+end
+
+---@param args string
+---@return { content?: string, roots?: string[], prompt?: string }
+function M.parse_args(args)
+  local out = {}
+  for word in (args or ''):gmatch '%S+' do
+    local content = word:match '^%-%-content=(.+)$'
+    local roots = word:match '^%-%-roots=(.+)$'
+    if content then
+      out.content = content
+    elseif roots then
+      out.roots = vim.split(roots, ',', { trimempty = true })
+    else
+      out.prompt = vim.trim((out.prompt and (out.prompt .. ' ') or '') .. word)
+    end
+  end
+  if out.prompt == '' then
+    out.prompt = nil
+  end
+  return out
 end
 
 function M.setup(opts)
@@ -816,13 +1098,34 @@ function M.setup(opts)
       stop()
     end,
   })
+
+  local contents = table.concat(config.contents, ',')
   vim.api.nvim_create_user_command('SembleRestart', M.restart, { desc = 'Restart the semble index daemon' })
   vim.api.nvim_create_user_command('SembleSearch', function(ctx)
-    M.picker { prompt = ctx.args ~= '' and ctx.args or nil }
-  end, { nargs = '*', desc = 'Semble semantic code search' })
+    local parsed = M.parse_args(ctx.args)
+    M.picker { prompt = parsed.prompt, content = parsed.content, roots = parsed.roots }
+  end, {
+    nargs = '*',
+    desc = 'Semble semantic code search (--content=' .. contents .. ', --roots=a,b)',
+    complete = function(arg_lead)
+      local suggestions = {}
+      for _, content in ipairs(config.contents) do
+        table.insert(suggestions, '--content=' .. content)
+      end
+      return vim.tbl_filter(function(item)
+        return vim.startswith(item, arg_lead)
+      end, suggestions)
+    end,
+  })
   vim.api.nvim_create_user_command('SembleRelated', function()
     M.related_picker()
   end, { desc = 'Find code related to the cursor location (semble)' })
+  vim.api.nvim_create_user_command('SembleResume', M.resume, { desc = 'Reopen the last semble picker' })
+  vim.api.nvim_create_user_command('SembleSavings', M.savings, { desc = 'Show semble token savings' })
+  vim.api.nvim_create_user_command('SembleStop', function()
+    M.stop()
+    notify('semble daemon stopped')
+  end, { desc = 'Stop the semble index daemon' })
 
   if vim.fn.executable 'semble' == 0 then
     notify('semble is not installed: `uv tool install semble`', vim.log.levels.WARN)
