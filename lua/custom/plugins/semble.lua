@@ -51,4 +51,10 @@ require('custom.semble').setup()
 --     that couples it to runtimepath layout.
 --   - no CI: `toolkit.nu test` is manual, and it needs `semble` installed plus network
 --     for the first model download.
---   - `semble install` (MCP/AGENTS.md integration) is not wired up; this is nvim-only.
+--   - MCP is out of scope here and already handled for the pi agent:
+--     ~/.pi/agent/mcp.json has `semble: uvx --from semble[mcp] semble` and
+--     ~/.pi/agent/extensions/semble-mcp.ts restores that entry. `semble install
+--     --agent pi --type mcp` would generate the same thing, so there is nothing to
+--     wire from this config. Note that pi's MCP server and this daemon each keep
+--     their own warm index (only the on-disk index is shared); if that ever matters,
+--     `semble --http` on localhost is the supported way to share one warm server.
