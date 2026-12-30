@@ -226,12 +226,13 @@ do
       )
     end
 
-    if vim.fn.has 'win32' == 1 then url = url:gsub('&', '^&') end
+    -- if vim.fn.has 'win32' == 1 then url = url:gsub('&', '^&') end
+
     vim.ui.open(url)
     vim.notify('Opened in browser: ' .. url)
   end
   vim.api.nvim_create_user_command('OpenLineInAzureDevops', open_line_in_ado, {})
-  vim.keymap.set('n', '<localleader>oa', open_line_in_ado, { desc = '[o]pen  [a]zure devops' })
+  vim.keymap.set('n', '<localleader>a', open_line_in_ado, { desc = '[a]zure devops: open line' })
 end
 
 --
