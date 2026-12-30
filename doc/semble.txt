@@ -24,11 +24,16 @@ Inside a semble picker:                            *semble-picker-mappings*
                 Open in split / vsplit / tab.
 <C-o> <C-q>     Send the chosen results (multi-select aware) to the quickfix list.
 <C-y>           Yank "<abs-path>:<line>".
-<C-n>           Hop: chunks related to the selected chunk.
+<M-h>           Hop: chunks related to the selected chunk.
 <C-r>           Reindex the project and re-run the query.
-<C-l>           Cycle content mode: code -> docs -> config -> all. Not bound in
+<C-b>           Cycle content mode: code -> docs -> config -> all. Not bound in
                 the help picker, which is docs-only.
-<C-d>           Toggle docs vs code. Not bound in the help picker.
+<C-d>           Toggle docs vs code. Not bound in the help picker. Inside semble
+                pickers this shadows telescope's preview scroll-down.
+
+Notes: `<C-q>` sends to quickfix *without* opening it (telescope's default opens
+it), and navigation stays on telescope's own keys (`<C-p>`/`<C-n>`,
+`<Down>`/`<Up>`).
 
 COMMANDS                                                        *semble-commands*
 

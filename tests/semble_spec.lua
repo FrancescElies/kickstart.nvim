@@ -137,15 +137,15 @@ if pb then
   -- gather the buffer-local maps while the prompt buffer is current
   local maps = {}
   vim.api.nvim_buf_call(pb, function()
-    for _, key in ipairs { '<C-o>', '<C-q>', '<C-r>', '<C-n>', '<C-l>', '<C-d>', '<C-y>', '<C-s>', '<C-v>', '<C-t>' } do
+    for _, key in ipairs { '<C-o>', '<C-q>', '<C-r>', '<M-h>', '<C-b>', '<C-d>', '<C-y>', '<C-s>', '<C-v>', '<C-t>' } do
       maps[key] = vim.fn.maparg(key, 'i', false, true)
       check('mapping ' .. key .. ' exists', maps[key] and maps[key].callback ~= nil)
     end
   end)
-  -- content cycle: <C-l> moves code -> docs and re-queries the same text
-  if maps['<C-l>'] then
+  -- content cycle: <C-b> moves code -> docs and re-queries the same text
+  if maps['<C-b>'] then
     local ok_cycle, cycle_err = pcall(function()
-      maps['<C-l>'].callback()
+      maps['<C-b>'].callback()
     end)
     check('content cycle runs', ok_cycle, cycle_err)
     wait(function()

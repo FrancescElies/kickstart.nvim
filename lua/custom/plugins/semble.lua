@@ -23,7 +23,7 @@ require('custom.semble').setup()
 -- Done
 --   - live picker: prompt -> debounced (80ms) daemon query, sequence-guarded so a
 --     slow reply cannot overwrite newer results; empty prompt clears the list.
---   - content modes: config.content default, `<C-l>` cycles code/docs/config/all,
+--   - content modes: config.content default, `<C-b>` cycles code/docs/config/all,
 --     `<C-d>` toggles docs, `:SembleSearch --content=docs`, all also honoured by the
 --     CLI fallback.
 --   - multi-repo: `--roots=a,b` or config.roots searches several repos as one corpus
@@ -31,7 +31,7 @@ require('custom.semble').setup()
 --   - preview: renders the chunk (no file read), real file line numbers via a folded
 --     blank prefix, query words highlighted with Search; devicons in results.
 --   - actions: <CR>/<C-s>/<C-v>/<C-t> open, <C-o>/<C-q> quickfix (multi-select aware),
---     <C-y> yank path:line, <C-n> hop to related chunks, <C-r> reindex.
+--     <C-y> yank path:line, <M-h> hop to related chunks, <C-r> reindex.
 --   - resilience: per-request timeout (60s), daemon restart on crash, interpreter
 --     candidates (semble shim shebang -> uv tool venv -> `uv run --with semble`),
 --     protocol handshake (client 2 / daemon 2 -> loud error on mismatch), one-shot CLI

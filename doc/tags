@@ -10,3 +10,4 @@ semble-mappings	semble.txt	/*semble-mappings*
 semble-picker-mappings	semble.txt	/*semble-picker-mappings*
 semble.nvim	semble.txt	/*semble.nvim*
 semble.txt	semble.txt	/*semble.txt*
+without	semble.txt	/*without*

@@ -9,7 +9,7 @@
 --- Falls back to one-shot `semble search` when the daemon cannot be started.
 ---
 --- Pickers: <CR>/<C-s>/<C-v>/<C-t> open, <C-o>/<C-q> to quickfix, <C-y> yank,
---- <C-n> hop to chunks related to the selection, <C-r> reindex, <C-l> cycle content mode
+--- <M-h> hop to chunks related to the selection, <C-r> reindex, <C-b> cycle content mode
 --- (code/docs/config/all), <C-d> docs-only quick toggle.
 local M = {}
 
@@ -29,7 +29,7 @@ local uv = vim.uv or vim.loop
 local config = {
   top_k = 30,
   content = 'code', -- 'code' | 'docs' | 'config' | 'all'
-  contents = { 'code', 'docs', 'config', 'all' }, -- <C-l> cycle order
+  contents = { 'code', 'docs', 'config', 'all' }, -- <C-b> cycle order
   roots = nil, -- extra search roots; nil means "just the current project"
   debounce = 80,
   timeout = 60000, -- per request; a cold index build on a big repo can take a while
@@ -825,7 +825,7 @@ local function attach_actions(prompt_bufnr, opts)
     ['<C-q>'] = qflist,
     ['<C-o>'] = qflist,
     ['<C-y>'] = yank,
-    ['<C-n>'] = hop,
+    ['<M-h>'] = hop,
   }
 end
 
@@ -999,7 +999,7 @@ function M.picker(opts)
 
   -- picker-local keys that need the closure state (content mode, reindex)
   if not opts.is_help then
-    vim.keymap.set('i', '<C-l>', function()
+    vim.keymap.set('i', '<C-b>', function()
       cycle_content(1)
     end, { buffer = bufnr, desc = 'semble: next content mode' })
     vim.keymap.set('i', '<C-d>', function()
@@ -1178,7 +1178,7 @@ function M.help_picker(opts)
   }
 end
 
----Chunks similar to a location (the cursor by default); `<C-n>` in the results hops
+---Chunks similar to a location (the cursor by default); `<M-h>` in the results hops
 ---again from the selected chunk.
 ---@param opts { root?: string, file?: string, line?: integer, content?: string, top_k?: integer }
 function M.related_picker(opts)
