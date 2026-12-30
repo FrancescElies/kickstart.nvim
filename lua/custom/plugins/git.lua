@@ -38,6 +38,8 @@ vim.api.nvim_create_autocmd('BufReadPost', {
 --
 do
   vim.opt.diffopt:append 'context:1000' -- show more context lines in hunks/commits
+  vim.opt.diffopt:append 'inline:word'
+
   vim.keymap.set('n', 'gh', '<cmd>diffget //2<cr>', { desc = 'get left diff' })
   vim.keymap.set('n', 'gl', '<cmd>diffget //3<cr>', { desc = 'get right diff' })
 end
