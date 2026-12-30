@@ -23,7 +23,7 @@ require('custom.semble').setup()
 -- Done
 --   - live picker: prompt -> debounced (80ms) daemon query, sequence-guarded so a
 --     slow reply cannot overwrite newer results; empty prompt clears the list.
---   - content modes: config.content default, `<C-s>` cycles code/docs/config/all,
+--   - content modes: config.content default, `<C-l>` cycles code/docs/config/all,
 --     `<C-d>` toggles docs, `:SembleSearch --content=docs`, all also honoured by the
 --     CLI fallback.
 --   - multi-repo: `--roots=a,b` or config.roots searches several repos as one corpus
@@ -43,6 +43,12 @@ require('custom.semble').setup()
 --     SIGKILLed editor whose forked children still hold the stdin pipe.
 --   - first-run feedback: one notification per root while its index builds.
 --   - extra commands: :SembleResume, :SembleSavings, :SembleRestart, :SembleStop.
+--   - nvim help corpus: semble skips `.txt`, so `<leader>sH` indexes a mirror this
+--     config owns ({stdpath cache}/semble-doc/{version}) holding hardlinks of
+--     $VIMRUNTIME/doc and every plugin's doc dir, plus a `.sembleignore` with
+--     `!*.txt`. <CR> extracts the nearest `*tag*` and runs `:help <tag>`.
+--     cold index ~15s (0.12, 135 core + ~180 plugin files), warm queries ~7ms.
+--     `:SembleHelpSync` re-links after plugin changes.
 --
 -- Left
 --   - preview rendering has still never been seen in a real UI (telescope creates no

@@ -9,7 +9,7 @@
 --- Falls back to one-shot `semble search` when the daemon cannot be started.
 ---
 --- Pickers: <CR>/<C-s>/<C-v>/<C-t> open, <C-o>/<C-q> to quickfix, <C-y> yank,
---- <C-n> hop to chunks related to the selection, <C-r> reindex, <C-g> cycle content mode
+--- <C-n> hop to chunks related to the selection, <C-r> reindex, <C-l> cycle content mode
 --- (code/docs/config/all), <C-d> docs-only quick toggle.
 local M = {}
 
@@ -29,7 +29,7 @@ local uv = vim.uv or vim.loop
 local config = {
   top_k = 30,
   content = 'code', -- 'code' | 'docs' | 'config' | 'all'
-  contents = { 'code', 'docs', 'config', 'all' }, -- <C-g> cycle order
+  contents = { 'code', 'docs', 'config', 'all' }, -- <C-l> cycle order
   roots = nil, -- extra search roots; nil means "just the current project"
   debounce = 80,
   timeout = 60000, -- per request; a cold index build on a big repo can take a while
@@ -999,7 +999,7 @@ function M.picker(opts)
 
   -- picker-local keys that need the closure state (content mode, reindex)
   if not opts.is_help then
-    vim.keymap.set('i', '<C-g>', function()
+    vim.keymap.set('i', '<C-l>', function()
       cycle_content(1)
     end, { buffer = bufnr, desc = 'semble: next content mode' })
     vim.keymap.set('i', '<C-d>', function()

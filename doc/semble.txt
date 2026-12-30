@@ -14,6 +14,8 @@ MAPPINGS                                                        *semble-mappings
 
 <leader>se      Live semantic search. The daemon is queried while you type.
 <leader>sE      Chunks related to the cursor location (find_related).
+<leader>sH      Search the nvim runtime + plugin help files ("vimdoc"); <CR>
+                opens the matching `:help` tag. See |semble-help-corpus|.
 
 Inside a semble picker:                            *semble-picker-mappings*
 
@@ -24,8 +26,9 @@ Inside a semble picker:                            *semble-picker-mappings*
 <C-y>           Yank "<abs-path>:<line>".
 <C-n>           Hop: chunks related to the selected chunk.
 <C-r>           Reindex the project and re-run the query.
-<C-s>           Cycle content mode: code -> docs -> config -> all.
-<C-d>           Toggle docs vs code.
+<C-l>           Cycle content mode: code -> docs -> config -> all. Not bound in
+                the help picker, which is docs-only.
+<C-d>           Toggle docs vs code. Not bound in the help picker.
 
 COMMANDS                                                        *semble-commands*
 
@@ -35,6 +38,8 @@ COMMANDS                                                        *semble-commands
                 point at other repositories; result paths are then prefixed with
                 the repo name.
 :SembleRelated  Chunks related to the cursor location.
+:SembleHelp     Search nvim + plugin help semantically (docs-only picker).
+:SembleHelpSync Re-link the help mirror after installing/removing plugins.
 :SembleResume   Reopen the last live picker with its query and content mode.
 :SembleSavings  Token-savings report for semble searches (scratch buffer).
 :SembleRestart  Kill and respawn the index daemon.
@@ -62,6 +67,28 @@ Environment variables honoured by the daemon:
 Index contents are controlled by `.gitignore` plus an optional `.sembleignore`
 (gitignore syntax). Extensions semble would skip can be force-included with a
 `!` pattern, e.g. `!*.proto` in `.sembleignore`.
+
+HELP CORPUS                                                *semble-help-corpus*
+
+Semble skips `.txt` files ("overly broad"), so nvim help cannot be indexed
+directly. `<leader>sH` mirrors the help files into a directory this config owns:
+>
+    {stdpath('cache')}/semble-doc/{nvim-version}/
+        .sembleignore        # "!*.txt" - force-include help files
+        vimdoc/              # hardlinks of $VIMRUNTIME/doc/*
+        {plugin}/            # hardlinks of each plugin's doc/*
+<
+Files are hardlinked (copied if the filesystem differs), which keeps their
+mtimes: the daemon's staleness check then works unchanged. The version
+directory means an nvim upgrade starts a fresh corpus instead of mixing
+versions. `:SembleHelpSync` re-links after installing or removing plugins; the
+help picker also syncs on open (~40ms for ~320 files).
+
+The first help search builds the index (15s for nvim 0.12 on a laptop, disk
+cached afterwards), then queries take ~5-10ms. In the help picker `<CR>` reads
+the nearest `*tag*` from the chunk and runs `:help <tag>`, so conceal, tag
+search and follow-up jumps work as usual. `<C-y>` yanks the file:line,
+`<C-o>` sends help chunks to quickfix.
 
 FILES                                                              *semble-files*
 

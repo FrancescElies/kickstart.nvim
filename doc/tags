@@ -5,6 +5,7 @@ semble	semble.txt	/*semble*
 semble-commands	semble.txt	/*semble-commands*
 semble-configuration	semble.txt	/*semble-configuration*
 semble-files	semble.txt	/*semble-files*
+semble-help-corpus	semble.txt	/*semble-help-corpus*
 semble-mappings	semble.txt	/*semble-mappings*
 semble-picker-mappings	semble.txt	/*semble-picker-mappings*
 semble.nvim	semble.txt	/*semble.nvim*
