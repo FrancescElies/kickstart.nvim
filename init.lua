@@ -451,11 +451,11 @@ do
   local builtin = require 'telescope.builtin'
   local function tele_find_all_files() builtin.find_files { no_ignore = true, no_ignore_parent = true, hidden = true } end
   local function find_files_buf_dir() builtin.find_files { cwd = vim.fn.expand '%:p:h' } end
-  vim.keymap.set('n', '<leader>sd', builtin.diagnostics, { desc = '[S]earch [d]iagnostics' })
-  vim.keymap.set('n', '<leader>sm', builtin.marks, { desc = '[S]earch [M]arks' })
-  vim.keymap.set('n', '<leader>sM', builtin.man_pages, { desc = '[S]earch [M]an pages' })
-  vim.keymap.set('n', '<leader>sh', builtin.help_tags, { desc = '[S]earch [H]elp' })
-  vim.keymap.set('n', '<leader>sk', builtin.keymaps, { desc = '[S]earch [K]eymaps' })
+  vim.keymap.set('n', '<leader>sd', builtin.diagnostics, { desc = '[d]iagnostics' })
+  vim.keymap.set('n', '<leader>sm', builtin.marks, { desc = '[M]arks' })
+  vim.keymap.set('n', '<leader>sM', builtin.man_pages, { desc = '[M]an pages' })
+  vim.keymap.set('n', '<leader>sh', builtin.help_tags, { desc = '[H]elp' })
+  vim.keymap.set('n', '<leader>sk', builtin.keymaps, { desc = '[K]eymaps' })
   -- <leader>sf / <leader>sg / <leader>sw backend: 'telescope' or 'fff'
   vim.g.search_backend = vim.g.search_backend or 'fff'
   local function use_fff() return vim.g.search_backend == 'fff' end
@@ -464,43 +464,43 @@ do
     vim.notify('Search backend: ' .. vim.g.search_backend)
   end
   vim.api.nvim_create_user_command('SearchBackendToggle', toggle_search_backend, { desc = 'Toggle sf/sg/sr picker between telescope and fff' })
-  vim.keymap.set('n', '<leader>sx', toggle_search_backend, { desc = '[S]earch e[x]change picker (telescope/fff)' })
+  vim.keymap.set('n', '<leader>sx', toggle_search_backend, { desc = 'e[x]change picker (telescope/fff)' })
   vim.keymap.set('n', '<leader>sf', function()
     if use_fff() then
       require('fff').find_files()
     else
       builtin.find_files()
     end
-  end, { desc = '[S]earch [F]iles' })
-  vim.keymap.set('n', '<leader>sF', find_files_buf_dir, { desc = "[S]earch [F]iles in buf's dir" })
-  vim.keymap.set('n', '<leader>sa', tele_find_all_files, { desc = '[S]earch [A]ll files' })
-  vim.keymap.set('n', '<leader>ss', builtin.builtin, { desc = '[S]earch [S]elect Telescope' })
+  end, { desc = '[F]iles' })
+  vim.keymap.set('n', '<leader>sF', find_files_buf_dir, { desc = "[F]iles in buf's dir" })
+  vim.keymap.set('n', '<leader>sa', tele_find_all_files, { desc = '[A]ll files' })
+  vim.keymap.set('n', '<leader>ss', builtin.builtin, { desc = '[S]elect Telescope' })
   vim.keymap.set({ 'n', 'v' }, '<leader>sw', function()
     if use_fff() then
       require('fff').live_grep_under_cursor()
     else
       builtin.grep_string()
     end
-  end, { desc = '[S]earch current [W]ord' })
+  end, { desc = 'current [W]ord' })
   vim.keymap.set('n', '<leader>sg', function()
     if use_fff() then
       require('fff').live_grep()
     else
       vim.cmd 'Telescope live-multi-grep'
     end
-  end, { desc = '[S]earch by [G]rep' })
-  vim.keymap.set('n', '<leader>sp', require('custom.repo-select').project_file_picker, { desc = '[S]earch [P]roject files' })
+  end, { desc = '[G]rep' })
+  vim.keymap.set('n', '<leader>sp', require('custom.repo-select').project_file_picker, { desc = '[P]roject' })
   vim.keymap.set('n', '<leader>sr', function()
     if use_fff() then
       vim.cmd 'FFFResume'
     else
       builtin.resume()
     end
-  end, { desc = '[S]earch [R]esume' })
-  vim.keymap.set('n', '<leader>s.', builtin.oldfiles, { desc = '[S]earch Recent Files ("." for repeat)' })
-  vim.keymap.set('n', '<leader>st', builtin.treesitter, { desc = '[S]earch [T]reesitter' })
-  vim.keymap.set('n', '<leader><leader>', builtin.buffers, { desc = '[ ] Find existing buffers' })
-  vim.keymap.set('n', '<leader>sc', builtin.commands, { desc = '[S]earch [C]ommands' })
+  end, { desc = '[R]esume' })
+  vim.keymap.set('n', '<leader>s.', builtin.oldfiles, { desc = 'Recent Files' })
+  vim.keymap.set('n', '<leader>st', builtin.treesitter, { desc = '[T]reesitter' })
+  vim.keymap.set('n', '<leader><leader>', builtin.buffers, { desc = 'Find existing buffers' })
+  vim.keymap.set('n', '<leader>sc', builtin.commands, { desc = '[C]ommands' })
   vim.keymap.set('n', 'ls', builtin.buffers, { desc = '[ ] Find existing buffers' })
   vim.keymap.set('n', '<leader>se', function()
     if vim.fn.executable 'semble' == 0 then
@@ -511,17 +511,20 @@ do
   vim.keymap.set('n', '<leader>sE', function()
     require('custom.semble').related_picker()
   end, { desc = '[Se]mble [R]elated chunks' })
+  vim.keymap.set('n', '<leader>sH', function()
+    require('custom.semble').help_picker()
+  end, { desc = '[Se]mble nvim [H]elp docs' })
   vim.keymap.set(
     'n',
     '<leader>sl',
     function() require('telescope.builtin').find_files { cwd = vim.fs.joinpath(vim.fn.stdpath 'config') } end,
-    { desc = '[S]earch [l]ua config' }
+    { desc = '[l]ua config' }
   )
   vim.keymap.set(
     'n',
     '<leader>su',
     function() require('telescope.builtin').find_files { cwd = vim.fs.joinpath(vim.fn.stdpath 'data') } end,
-    { desc = '[S]earch l[u]a packages' }
+    { desc = 'l[u]a packages' }
   )
   vim.keymap.set('n', '<leader>sz', builtin.spell_suggest, { desc = 'Spell suggest (Telescope)' })
 
@@ -552,18 +555,18 @@ do
 
   vim.keymap.set(
     'n',
-    '<leader>s/',
+    '<leader>so',
     function()
       builtin.live_grep {
         grep_open_files = true,
         prompt_title = 'Live Grep in Open Files',
       }
     end,
-    { desc = '[S]earch [/] in Open Files' }
+    { desc = 'Open files' }
   )
 
   -- <leader>sN: this config; <leader>sn is the notes group (lua/custom/plugins/notes.lua)
-  vim.keymap.set('n', '<leader>sN', function() builtin.find_files { cwd = vim.fn.stdpath 'config' } end, { desc = '[S]earch [N]eovim files' })
+  vim.keymap.set('n', '<leader>sN', function() builtin.find_files { cwd = vim.fn.stdpath 'config' } end, { desc = 'Neovim files' })
 end
 
 -- ============================================================

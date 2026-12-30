@@ -24,7 +24,7 @@ Inside a semble picker:                            *semble-picker-mappings*
 <C-y>           Yank "<abs-path>:<line>".
 <C-n>           Hop: chunks related to the selected chunk.
 <C-r>           Reindex the project and re-run the query.
-<C-g>           Cycle content mode: code -> docs -> config -> all.
+<C-s>           Cycle content mode: code -> docs -> config -> all.
 <C-d>           Toggle docs vs code.
 
 COMMANDS                                                        *semble-commands*

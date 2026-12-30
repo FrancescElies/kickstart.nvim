@@ -23,7 +23,7 @@ require('custom.semble').setup()
 -- Done
 --   - live picker: prompt -> debounced (80ms) daemon query, sequence-guarded so a
 --     slow reply cannot overwrite newer results; empty prompt clears the list.
---   - content modes: config.content default, `<C-g>` cycles code/docs/config/all,
+--   - content modes: config.content default, `<C-s>` cycles code/docs/config/all,
 --     `<C-d>` toggles docs, `:SembleSearch --content=docs`, all also honoured by the
 --     CLI fallback.
 --   - multi-repo: `--roots=a,b` or config.roots searches several repos as one corpus

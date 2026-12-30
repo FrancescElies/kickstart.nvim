@@ -144,10 +144,10 @@ if pb then
   end)
   -- content cycle: <C-g> moves code -> docs and re-queries the same text
   if maps['<C-g>'] then
-    local ok_cycle = pcall(function()
+    local ok_cycle, cycle_err = pcall(function()
       maps['<C-g>'].callback()
     end)
-    check('content cycle runs', ok_cycle)
+    check('content cycle runs', ok_cycle, cycle_err)
     wait(function()
       return picker.prompt_title and picker.prompt_title:find '%[docs%]' ~= nil
     end, 2000)
@@ -202,6 +202,44 @@ if vim.fn.executable 'semble' == 1 then
     vim.cmd 'bwipeout!'
   end
 end
+
+-- ------------------------------------------------------------ nvim help corpus
+local mirror = semble.sync_help_docs()
+check('help mirror has files', mirror.total > 100, ('%d files from %d sources'):format(mirror.total, mirror.sources))
+check('help mirror includes nvim runtime docs', vim.fn.isdirectory(vim.fs.joinpath(mirror.root, 'vimdoc')) == 1)
+check(
+  'help mirror force-includes .txt',
+  table.concat(vim.fn.readfile(vim.fs.joinpath(mirror.root, '.sembleignore')), '\n'):find('!%*%.txt') ~= nil
+)
+
+local help = { done = false, results = {} }
+semble.search('how do I fold lines of code', { roots = { mirror.root }, content = 'docs', top_k = 3 }, function(err, results)
+  help.err, help.results, help.done = err, results or {}, true
+end)
+check('help search completes', wait(function() return help.done end, 120000), 'timeout')
+check('help search finds vimdoc', help.results[1] and help.results[1].file_path:match '^vimdoc/' ~= nil, help.results[1] and help.results[1].file_path)
+check(
+  'help search finds the fold topic',
+  help.results[1] and help.results[1].file_path:find 'fold%.txt' ~= nil,
+  help.results[1] and help.results[1].file_path
+)
+
+local tag = help.results[1] and semble.extract_tag(help.results[1].content, help.results[1].rel_path)
+check('tag extracted from a help chunk', tag ~= nil and tag:match '%a' ~= nil, tostring(tag))
+check('extract_tag falls back to the file name', semble.extract_tag('no tags here', 'fold.txt') == 'fold')
+
+if tag then
+  local help_ok = pcall(vim.cmd, 'help ' .. tag)
+  check(
+    '`help <tag>` opens a help buffer',
+    help_ok and vim.bo.filetype == 'help',
+    help_ok and vim.bo.filetype or 'help lookup failed'
+  )
+  vim.cmd 'helpclose'
+end
+
+check('SembleHelp command exists', vim.fn.exists ':SembleHelp' == 2)
+check('SembleHelpSync command exists', vim.fn.exists ':SembleHelpSync' == 2)
 
 -- ------------------------------------------------------------- protocol handling
 local parsed = semble.parse_args '--content=docs --roots=/a,/b some words'

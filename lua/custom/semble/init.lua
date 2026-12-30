@@ -758,13 +758,15 @@ local function attach_actions(prompt_bufnr, opts)
   opts = opts or {}
   local actions = require 'telescope.actions'
   local action_state = require 'telescope.actions.state'
+  ---@type fun(entry: table, mode: string)
+  local open_entry = opts.open or open
 
   local function selected(mode)
     return function()
       local entry = action_state.get_selected_entry()
       if entry then
         actions.close(prompt_bufnr)
-        open(entry, mode)
+        open_entry(entry, mode)
       end
     end
   end
@@ -879,7 +881,12 @@ function M.picker(opts)
 
   local content = opts.content or config.content
   local root = roots[1]
-  local spec = setup_picker { root = root, content = content, prompt_title = picker_label(roots, content) }
+  local spec = setup_picker {
+    root = root,
+    content = content,
+    prompt_title = opts.prompt_title or picker_label(roots, content),
+    open = opts.open,
+  }
   local picker = pickers.new({}, spec)
 
   local timer = uv.new_timer()
@@ -903,7 +910,9 @@ function M.picker(opts)
     if text == '' then
       return render {}
     end
-    state.last = { query = text, content = content, roots = roots }
+    if not opts.is_help then
+      state.last = { query = text, content = content, roots = roots }
+    end
     M.search(text, { roots = roots, content = content }, function(err, results)
       if mine ~= seq or closed then
         return
@@ -989,12 +998,14 @@ function M.picker(opts)
   })
 
   -- picker-local keys that need the closure state (content mode, reindex)
-  vim.keymap.set('i', '<C-g>', function()
-    cycle_content(1)
-  end, { buffer = bufnr, desc = 'semble: next content mode' })
-  vim.keymap.set('i', '<C-d>', function()
-    set_content(content == 'docs' and 'code' or 'docs')
-  end, { buffer = bufnr, desc = 'semble: toggle docs' })
+  if not opts.is_help then
+    vim.keymap.set('i', '<C-g>', function()
+      cycle_content(1)
+    end, { buffer = bufnr, desc = 'semble: next content mode' })
+    vim.keymap.set('i', '<C-d>', function()
+      set_content(content == 'docs' and 'code' or 'docs')
+    end, { buffer = bufnr, desc = 'semble: toggle docs' })
+  end
   vim.keymap.set('i', '<C-r>', function()
     for _, r in ipairs(roots) do
       M.mark_root_dirty(r)
@@ -1020,6 +1031,151 @@ local function results_picker(results, opts)
   local spec = setup_picker { root = opts.root, content = opts.content, prompt_title = opts.prompt_title }
   spec.finder = finders.new_table { results = results, entry_maker = entry_maker(opts) }
   pickers.new({}, spec):find()
+end
+
+--- Help corpus: semble skips `.txt` ("overly broad"), so nvim help is indexed from a
+--- mirror directory this module owns, with a `.sembleignore` that force-includes
+--- `.txt`. Files are hardlinked (falling back to copies) to keep mtime-based
+--- invalidation working without duplicating megabytes on disk.
+---@return string
+function M.help_mirror()
+  local version = table.concat({ vim.version().major, vim.version().minor, vim.version().patch }, '.')
+  return vim.fs.joinpath(vim.fn.stdpath 'cache', 'semble-doc', version)
+end
+
+---Directories holding help files: the nvim runtime plus every installed plugin.
+---@return { label: string, dir: string }[]
+local function doc_sources()
+  local sources, seen = {}, {}
+  local function add(label, dir)
+    if vim.fn.isdirectory(dir) == 0 then
+      return
+    end
+    local clean = (vim.fn.fnamemodify(dir, ':p')):gsub('/$', '')
+    if seen[clean] then
+      return
+    end
+    seen[clean] = true
+    sources[#sources + 1] = { label = label:gsub('[^%w%-_.]', '_'), dir = clean }
+  end
+
+  local runtime = vim.env.VIMRUNTIME
+  if runtime and runtime ~= '' then
+    add('vimdoc', vim.fs.joinpath(runtime, 'doc'))
+  end
+  for _, dir in ipairs(vim.fn.glob(vim.fn.stdpath 'data' .. '/site/pack/*/*/*/doc', false, true)) do
+    add(vim.fs.basename(vim.fs.dirname(dir)), dir)
+  end
+  for _, dir in ipairs(vim.fn.glob(vim.fn.stdpath 'config' .. '/pack/*/*/*/doc', false, true)) do
+    add(vim.fs.basename(vim.fs.dirname(dir)), dir)
+  end
+  return sources
+end
+
+---Mirror the help corpus into `help_mirror()`, linking only what changed.
+---@return { root: string, total: integer, updated: integer, sources: integer }
+function M.sync_help_docs()
+  local root = M.help_mirror()
+  vim.fn.mkdir(root, 'p')
+  local ignore = vim.fs.joinpath(root, '.sembleignore')
+  if vim.fn.filereadable(ignore) == 0 then
+    vim.fn.writefile({ '!*.txt' }, ignore)
+  end
+
+  local wanted, total, updated = {}, 0, 0
+  local sources = doc_sources()
+  for _, source in ipairs(sources) do
+    local dest_dir = vim.fs.joinpath(root, source.label)
+    vim.fn.mkdir(dest_dir, 'p')
+    for _, name in ipairs(vim.fn.readdir(source.dir)) do
+      local from = vim.fs.joinpath(source.dir, name)
+      if not name:match '^%.' and vim.fn.filereadable(from) == 1 then
+        local to = vim.fs.joinpath(dest_dir, name)
+        wanted[to] = true
+        total = total + 1
+        local src_stat, dst_stat = uv.fs_stat(from), uv.fs_stat(to)
+        local current = src_stat
+          and dst_stat
+          and dst_stat.mtime.sec == src_stat.mtime.sec
+          and dst_stat.size == src_stat.size
+        if not current then
+          uv.fs_unlink(to)
+          -- hardlinks keep the mtime, so the daemon's staleness check still works
+          if not uv.fs_link(from, to) then
+            uv.fs_copyfile(from, to)
+          end
+          updated = updated + 1
+        end
+      end
+    end
+  end
+
+  -- prune links whose plugin or help file is gone
+  for _, dir in ipairs(vim.fn.glob(root .. '/*', false, true)) do
+    if vim.fn.isdirectory(dir) == 1 then
+      for _, name in ipairs(vim.fn.readdir(dir)) do
+        local path = vim.fs.joinpath(dir, name)
+        if not wanted[path] then
+          uv.fs_unlink(path)
+        end
+      end
+    end
+  end
+
+  state.help_sources = #sources
+  return { root = root, total = total, updated = updated, sources = #sources }
+end
+
+---Nearest vimdoc tag in a chunk, for `:help <tag>` instead of opening the raw file.
+---@param content string
+---@param file_path string?
+---@return string?
+function M.extract_tag(content, file_path)
+  for line in (content or ''):gmatch '[^\n]+' do
+    local tag = line:match '%*([%w%._%-:#]+)%*'
+    if tag and tag:match '%a' then
+      return tag
+    end
+  end
+  local base = file_path and vim.fs.basename(file_path):gsub('%.txt$', '') or nil
+  if base and base ~= '' then
+    return base
+  end
+end
+
+---Open a help result as `:help <tag>`, so conceal, tag highlighting and `:h` jumps work.
+---@param entry table
+---@param mode string
+local function open_help(entry, mode)
+  local tag = M.extract_tag(entry.value.content, entry.value.rel_path or entry.value.file_path)
+  if tag then
+    local prefix = mode == 'vsplit' and 'vertical ' or ''
+    local ok = pcall(vim.cmd, prefix .. 'help ' .. tag)
+    if ok then
+      -- `:help` lands on the tag's own line, no need to restore the chunk offset
+      return
+    end
+    notify(('no help tag %q, opening the raw file'):format(tag), vim.log.levels.WARN)
+  end
+  open(entry, mode == 'tab' and 'tab' or 'edit')
+end
+
+---Docs-only picker over the nvim runtime and plugin help files.
+---@param opts { prompt?: string, sync?: boolean }
+function M.help_picker(opts)
+  opts = opts or {}
+  if opts.sync ~= false then
+    M.sync_help_docs()
+  end
+  local root = M.help_mirror()
+  M.picker {
+    roots = { root },
+    content = 'docs',
+    prompt = opts.prompt,
+    open = open_help,
+    prompt_title = 'Semble help: nvim + plugins [docs]',
+    is_help = true,
+  }
 end
 
 ---Chunks similar to a location (the cursor by default); `<C-n>` in the results hops
@@ -1117,6 +1273,13 @@ function M.setup(opts)
       end, suggestions)
     end,
   })
+  vim.api.nvim_create_user_command('SembleHelp', function(ctx)
+    M.help_picker { prompt = ctx.args ~= '' and ctx.args or nil }
+  end, { nargs = '*', desc = 'Search nvim + plugin help semantically (semble)' })
+  vim.api.nvim_create_user_command('SembleHelpSync', function()
+    local result = M.sync_help_docs()
+    notify(('help corpus: %d files from %d sources (%d updated) in %s'):format(result.total, result.sources, result.updated, result.root))
+  end, { desc = 'Re-link the nvim/plugin help mirror used by :SembleHelp' })
   vim.api.nvim_create_user_command('SembleRelated', function()
     M.related_picker()
   end, { desc = 'Find code related to the cursor location (semble)' })
