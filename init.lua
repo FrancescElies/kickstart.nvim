@@ -160,6 +160,7 @@ do
       { '<leader>c', group = 'Chat' },
       { '<leader>g', group = 'Git', mode = { 'n', 'v' } },
       { '<leader>g/', group = 'Git search', mode = { 'n', 'v' } },
+      { '<localleader>g', group = 'Git buffer', mode = { 'n', 'v' } },
       { '<localleader>h', group = 'Git Hunk' },
       { '<leader>h', group = 'Git Hunk', mode = { 'n', 'v' } },
       { '<leader>l', group = 'Lua' },

@@ -51,4 +51,4 @@ local function open_all_urls_in_buffer()
 end
 
 vim.api.nvim_create_user_command('OpenUrls', open_all_urls_in_buffer, {})
-vim.keymap.set('n', '<leader>gX', open_all_urls_in_buffer, { desc = 'Open all http(s) links in buffer' })
+vim.keymap.set('n', '<localleader>gX', open_all_urls_in_buffer, { desc = 'Open all http(s) links in buffer' })

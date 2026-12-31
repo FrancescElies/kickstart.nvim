@@ -2,11 +2,11 @@ local fn = require 'custom.fn'
 local tele = require 'telescope.builtin'
 
 vim.keymap.set('n', '<leader>gb', tele.git_branches, { desc = '[g]it [b]ranches' })
-vim.keymap.set('n', '<leader>gL', tele.git_commits, { desc = '[g]it [l]og (cwd)' })
-vim.keymap.set('n', '<leader>gl', tele.git_bcommits, { desc = '[g]it [l]og buffer' })
+vim.keymap.set('n', '<leader>gl', tele.git_commits, { desc = '[g]it [l]og (cwd)' })
+vim.keymap.set('n', '<localleader>gl', tele.git_bcommits, { desc = '[g]it [l]og buffer' })
 vim.keymap.set('n', '<leader>gt', tele.git_status, { desc = '[g]it [t]elescope status ' })
 vim.keymap.set('n', '<leader>gz', tele.git_stash, { desc = '[g]it [z]stash' })
-vim.keymap.set('v', '<leader>gl', tele.git_bcommits_range, { desc = '[g]it [l]og (sel. lines)' })
+vim.keymap.set('v', '<localleader>gl', tele.git_bcommits_range, { desc = '[g]it [l]og (sel. lines)' })
 
 local function insert_my_commit_msg(buf)
   buf = buf or 0
