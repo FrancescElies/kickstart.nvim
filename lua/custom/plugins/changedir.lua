@@ -33,5 +33,5 @@ vim.api.nvim_create_user_command('CdBufRootDir', function()
 end, { desc = "changes dir to git's root (toplevel)" })
 
 vim.keymap.set('n', 'cdd', ':CdBufDir<cr>', { desc = '[cd] buf [d]ir' })
-vim.keymap.set('n', 'cd', ':CdBufRootDir<cr>', { desc = '[cd] buf root dir' })
+vim.keymap.set('n', 'cD', ':CdBufRootDir<cr>', { desc = '[cd] buf root dir' })
 
