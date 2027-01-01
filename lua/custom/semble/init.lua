@@ -1,16 +1,19 @@
 --- Semble integration: fast semantic code search (https://github.com/MinishLab/semble) behind
---- a telescope picker. A small python daemon keeps the semble index warm so a query costs
---- ~5-10ms instead of the ~2.4s a `semble search` CLI call needs to boot python + the model.
+--- a telescope picker. A small python daemon relays queries to ONE shared `semble --http`
+--- MCP server on localhost that every agent uses -- pi's MCP client points at the same
+--- URL -- so a single warm index serves all of them.
 ---
 ---   require('custom.semble').picker()          -- live search (drives <leader>se)
 ---   require('custom.semble').related_picker()  -- chunks similar to the cursor location (<leader>sE)
 ---   require('custom.semble').resume()          -- reopen the last live picker
 ---
---- Falls back to one-shot `semble search` when the daemon cannot be started.
+--- Falls back to one-shot `semble search` when the daemon cannot be started. The daemon
+--- spawns the shared server detached when its port is closed and reconnects if it dies;
+--- the server survives nvim exit on purpose.
 ---
 --- Pickers: <CR>/<C-s>/<C-v>/<C-t> open, <C-o>/<C-q> to quickfix, <C-y> yank,
---- <M-h> hop to chunks related to the selection, <C-r> reindex, <C-b> cycle content mode
---- (code/docs/config/all), <C-d> docs-only quick toggle.
+--- <M-h> hop to chunks related to the selection, <C-r> re-run the query, <C-b> cycle
+--- content mode (code/docs/config/all), <C-d> docs-only quick toggle.
 local M = {}
 
 local uv = vim.uv or vim.loop
@@ -28,15 +31,16 @@ local uv = vim.uv or vim.loop
 
 local config = {
   top_k = 30,
-  content = 'code', -- 'code' | 'docs' | 'config' | 'all'
+  content = 'code', -- 'code' | 'docs' | 'config' | 'all'; sent per query, the server indexes on demand
   contents = { 'code', 'docs', 'config', 'all' }, -- <C-b> cycle order
   roots = nil, -- extra search roots; nil means "just the current project"
   debounce = 80,
-  timeout = 60000, -- per request; a cold index build on a big repo can take a while
+  timeout = 60000, -- per request; a first index build on a big repo can take a while
   prompt_prefix = 'Semble ',
-  proto = 2, -- daemon protocol this client speaks
+  proto = 3, -- daemon protocol this client speaks
+  host = '127.0.0.1', -- shared MCP server; keep in sync with pi's mcp.json (http://host:port/mcp)
+  port = 8000,
   icons = true,
-  progress_notify = true, -- one notice per root while its first index builds
 }
 
 local state = {
@@ -58,11 +62,9 @@ local state = {
   next_id = 0,
   rest = '', -- partial stdout line
   stderr_buf = {},
-  dirty = {}, -- root|content -> index needs refresh before the next query
   cli_busy = false, -- one-shot CLI fallback in flight (no daemon available)
   cli_next = nil, -- newest query to run once it returns
   on_ready = {},
-  indexing = {}, -- root -> "indexing" notification is up
   preview_query = nil, -- query to highlight in the preview
   last = nil, -- { query, content, roots } for resume()
 }
@@ -84,7 +86,10 @@ local function read_head(path, limit)
   return data
 end
 
---- Python interpreters that have `semble` importable, best guess first.
+--- Python interpreters able to run the daemon, best guess first. The daemon is a plain
+--- MCP client now (the index lives in the server process), so it needs the `mcp` SDK,
+--- not `semble` itself: candidates are probed once per session, and the `uv run`
+--- fallback is always kept (it pulls `semble[mcp]` by construction).
 ---@return string[][]
 local function python_candidates()
   local out = {}
@@ -103,19 +108,34 @@ local function python_candidates()
     table.insert(out, argv)
   end
 
-  -- 1. the interpreter the `semble` shim is pinned to (uv tool install)
+  ---@param argv string[]
+  local function probe(argv)
+    if vim.fn.executable(argv[1]) ~= 1 then
+      return false
+    end
+    vim.fn.system(vim.list_extend(vim.list_slice(argv), { '-c', 'import mcp' }))
+    return vim.v.shell_error == 0
+  end
+
+  -- 1. the interpreter the `semble` shim is pinned to (`uv tool install 'semble[mcp]'`)
   local shim = vim.fn.exepath 'semble'
   if shim ~= '' then
     local head = read_head(shim, 512) or ''
     local shebang = head:match '^#!([^\n]+)'
     if shebang then
-      add(vim.split(shebang, '%s+', { trimempty = true }))
+      local argv = vim.split(shebang, '%s+', { trimempty = true })
+      if probe(argv) then
+        add(argv)
+      end
     end
   end
 
   -- 2. the uv tool venv for semble, on the usual platforms
   for _, dir in ipairs { '~/.local/share/uv/tools/semble/bin/python', '~/Library/Application Support/uv/tools/semble/bin/python' } do
-    add { (vim.fn.expand(dir)) }
+    local argv = { (vim.fn.expand(dir)) }
+    if probe(argv) then
+      add(argv)
+    end
   end
 
   -- 3. let uv resolve it (slower to start, but always correct)
@@ -140,9 +160,6 @@ local function script_path()
   return state.script
 end
 
-local function key_of(root, content)
-  return root .. '\0' .. (content or config.content)
-end
 
 ---Resolve one in-flight request: stop its timeout and hand the reply to its callback.
 local function deliver(id, err, msg)
@@ -240,9 +257,6 @@ local function handle_line(line)
     end
     if msg.ready then
       state.ready = true
-      if state.indexing[msg.root or ''] then
-        state.indexing[msg.root or ''] = nil
-      end
       vim.schedule(function()
         local hooks = state.on_ready
         state.on_ready = {}
@@ -252,7 +266,7 @@ local function handle_line(line)
         flush_queue()
       end)
     elseif msg.error then
-      notify(('semble could not index %s: %s'):format(msg.root, msg.error), vim.log.levels.ERROR)
+      notify(('semble daemon could not start for %s: %s'):format(msg.root, msg.error), vim.log.levels.ERROR)
     end
     return
   end
@@ -287,7 +301,6 @@ local function stop()
   state.queue = {}
   state.rest = ''
   state.stderr_buf = {}
-  state.indexing = {}
   if state.proc then
     pcall(function()
       state.proc:kill(15)
@@ -321,17 +334,12 @@ local function spawn(root, content)
   state.candidates = state.candidates or python_candidates()
   local argv = state.candidates[state.candidate]
   if not argv then
-    state.broken = 'no python with `semble` installed (try `uv tool install semble`)'
+    state.broken = 'no python with the `mcp` SDK (try `uv tool install "semble[mcp]"`)'
     return false, state.broken
   end
 
   local exe, args = argv[1], vim.list_slice(argv, 2)
-  vim.list_extend(args, { script, root, content })
-
-  if config.progress_notify and not state.indexing[root] then
-    state.indexing[root] = true
-    notify(('indexing %s…'):format(root))
-  end
+  vim.list_extend(args, { script, root, content, config.host, tostring(config.port) })
 
   local stdin, stdout, stderr = uv.new_pipe(false), uv.new_pipe(false), uv.new_pipe(false)
   local generation = state.generation
@@ -351,7 +359,6 @@ local function spawn(root, content)
       -- try the next interpreter once, then give up for this session
       if state.candidate < #(state.candidates or {}) then
         state.candidate = state.candidate + 1
-        state.dirty[key_of(root, content)] = true
         M.ensure(root, content)
       else
         state.broken = err
@@ -441,10 +448,10 @@ function M.root(buf)
   return root or vim.fn.getcwd()
 end
 
----Search one or more roots for `query`. Runs `refresh` first when the index is known
----to be stale.
+---Search one or more roots for `query`. The shared server keeps its own index warm and
+---revalidates it against file mtimes on every call, so no client-side refresh is needed.
 ---@param query string
----@param opts { root?: string, roots?: string[], content?: string, top_k?: integer, refresh?: boolean }
+---@param opts { root?: string, roots?: string[], content?: string, top_k?: integer }
 ---@param cb fun(err: string?, results: SembleResult[])
 function M.search(query, opts, cb)
   opts = opts or {}
@@ -454,7 +461,6 @@ function M.search(query, opts, cb)
   end
   local content = opts.content or config.content
   local primary = roots[1]
-  local k = key_of(primary, content)
   local top_k = opts.top_k or config.top_k
 
   local function run()
@@ -474,17 +480,7 @@ function M.search(query, opts, cb)
     return M.cli_search(query, { root = primary, roots = roots, content = content, top_k = top_k }, cb)
   end
 
-  if state.dirty[k] or opts.refresh then
-    state.dirty[k] = nil
-    rpc({ op = 'refresh', root = primary, roots = #roots > 1 and roots or nil, content = content }, function(err)
-      if err then
-        return cb(err)
-      end
-      run()
-    end)
-  else
-    run()
-  end
+  run()
 end
 
 ---Chunks similar to the chunk under the cursor.
@@ -563,20 +559,6 @@ function M.cli_search(query, opts, cb)
   end)
 end
 
----Mark every content mode of `root` stale so the next query reindexes it.
----Marking all modes (not just `config.content`) keeps the flag aligned with the
----content a picker may have asked for.
----@param root string
-function M.mark_root_dirty(root)
-  for _, content in ipairs(config.contents) do
-    state.dirty[key_of(root, content)] = true
-  end
-end
-
----@param buf integer?
-function M.mark_dirty(buf)
-  M.mark_root_dirty(M.root(buf))
-end
 
 function M.restart()
   local root, content = state.root, state.content
@@ -961,7 +943,6 @@ function M.picker(opts)
     pcall(function()
       picker.layout.prompt.border:change_title(label)
     end)
-    M.mark_root_dirty(root)
     query(current_prompt())
   end
 
@@ -997,7 +978,7 @@ function M.picker(opts)
     end,
   })
 
-  -- picker-local keys that need the closure state (content mode, reindex)
+  -- picker-local keys that need the closure state (content mode, re-run)
   if not opts.is_help then
     vim.keymap.set('i', '<C-b>', function()
       cycle_content(1)
@@ -1007,11 +988,8 @@ function M.picker(opts)
     end, { buffer = bufnr, desc = 'semble: toggle docs' })
   end
   vim.keymap.set('i', '<C-r>', function()
-    for _, r in ipairs(roots) do
-      M.mark_root_dirty(r)
-    end
     query(current_prompt())
-  end, { buffer = bufnr, desc = 'semble: reindex' })
+  end, { buffer = bufnr, desc = 'semble: re-run query' })
 
   if opts.prompt and opts.prompt ~= '' then
     picker:set_prompt(opts.prompt)
@@ -1237,17 +1215,9 @@ end
 function M.setup(opts)
   config = vim.tbl_deep_extend('force', config, opts or {})
 
+  -- no BufWritePost dirty-marking anymore: the shared server revalidates its own
+  -- indexes against mtimes, so edits made anywhere (nvim included) are picked up there
   local group = vim.api.nvim_create_augroup('semble', { clear = true })
-  vim.api.nvim_create_autocmd('BufWritePost', {
-    group = group,
-    callback = function(ev)
-      local name = vim.api.nvim_buf_get_name(ev.buf)
-      if name == '' or name:match '^%w+://' then
-        return
-      end
-      M.mark_root_dirty(M.root(ev.buf))
-    end,
-  })
   vim.api.nvim_create_autocmd('VimLeavePre', {
     group = group,
     callback = function()
@@ -1256,7 +1226,7 @@ function M.setup(opts)
   })
 
   local contents = table.concat(config.contents, ',')
-  vim.api.nvim_create_user_command('SembleRestart', M.restart, { desc = 'Restart the semble index daemon' })
+  vim.api.nvim_create_user_command('SembleRestart', M.restart, { desc = 'Restart the semble daemon (reconnects to the shared server)' })
   vim.api.nvim_create_user_command('SembleSearch', function(ctx)
     local parsed = M.parse_args(ctx.args)
     M.picker { prompt = parsed.prompt, content = parsed.content, roots = parsed.roots }
@@ -1287,11 +1257,11 @@ function M.setup(opts)
   vim.api.nvim_create_user_command('SembleSavings', M.savings, { desc = 'Show semble token savings' })
   vim.api.nvim_create_user_command('SembleStop', function()
     M.stop()
-    notify('semble daemon stopped')
-  end, { desc = 'Stop the semble index daemon' })
+    notify('semble daemon stopped (the shared HTTP server keeps running)')
+  end, { desc = 'Stop the semble daemon; the shared HTTP server keeps running' })
 
   if vim.fn.executable 'semble' == 0 then
-    notify('semble is not installed: `uv tool install semble`', vim.log.levels.WARN)
+    notify('semble is not installed: `uv tool install "semble[mcp]"`', vim.log.levels.WARN)
   end
 end
 

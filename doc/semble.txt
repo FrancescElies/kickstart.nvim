@@ -2,12 +2,16 @@
 
 Semble (https://github.com/MinishLab/semble) indexes a repository and answers
 natural-language or code queries with just the chunks that match, instead of
-reading whole files. This config runs a small python daemon that keeps the
-index warm, so a query costs ~5-10ms rather than the ~2.4s a one-shot
-`semble search` needs (interpreter + embedding model startup).
+reading whole files. This config runs a small python daemon that relays queries
+to ONE shared `semble --http` MCP server on localhost (default port 8000) --
+the same server pi's MCP client uses -- so a single warm index serves all
+agents: queries cost milliseconds rather than the ~2.4s a one-shot `semble
+search` needs (interpreter + embedding model startup). The daemon spawns the
+server detached if it is not running yet and reconnects if it dies; the server
+outlives both nvim and pi on purpose.
 
-Requires the `semble` command: >
-    uv tool install semble
+Requires the `semble` command with its MCP extra: >
+    uv tool install 'semble[mcp]'
 <
 
 MAPPINGS                                                        *semble-mappings*
@@ -25,7 +29,8 @@ Inside a semble picker:                            *semble-picker-mappings*
 <C-o> <C-q>     Send the chosen results (multi-select aware) to the quickfix list.
 <C-y>           Yank "<abs-path>:<line>".
 <M-h>           Hop: chunks related to the selected chunk.
-<C-r>           Reindex the project and re-run the query.
+<C-r>           Re-run the query (the server revalidates its own indexes;
+                there is no client-side reindex anymore).
 <C-b>           Cycle content mode: code -> docs -> config -> all. Not bound in
                 the help picker, which is docs-only.
 <C-d>           Toggle docs vs code. Not bound in the help picker. Inside semble
@@ -47,8 +52,8 @@ COMMANDS                                                        *semble-commands
 :SembleHelpSync Re-link the help mirror after installing/removing plugins.
 :SembleResume   Reopen the last live picker with its query and content mode.
 :SembleSavings  Token-savings report for semble searches (scratch buffer).
-:SembleRestart  Kill and respawn the index daemon.
-:SembleStop     Stop the daemon (the next query starts it again).
+:SembleRestart  Kill and respawn the daemon (it reconnects to the shared server).
+:SembleStop     Stop the daemon; the shared HTTP server keeps running for other agents.
 
 CONFIGURATION                                                *semble-configuration*
 
@@ -58,14 +63,16 @@ Call `setup()` (already done in lua/custom/plugins/semble.lua) with any of: >
       content = 'code',        -- default content mode
       roots = nil,             -- extra roots for every picker, e.g. { '~/src/a' }
       debounce = 80,           -- ms between keystroke and query
-      timeout = 60000,         -- per request, a cold index build can be slow
+      timeout = 60000,         -- per request, a first index build can be slow
       icons = true,            -- devicons in results (needs a nerd font)
-      progress_notify = true,  -- notify while a first index builds
+      host = '127.0.0.1',      -- shared MCP server host (keep in sync with pi's mcp.json)
+      port = 8000,             -- shared MCP server port (same URL: http://host:port/mcp)
     }
 <
 Environment variables honoured by the daemon:
-  `SEMBLE_NVIM_CHECK_INTERVAL`  seconds between mtime walks (default 1.0) used
-                                to notice edits made outside nvim.
+  `SEMBLE_NVIM_HOST`, `SEMBLE_NVIM_PORT`  override `host`/`port`.
+  `SEMBLE_MCP_IDLE_TIMEOUT`    server-side: seconds an idle index stays warm
+                                (default 0 = never dropped); see semble's docs.
   `SEMBLE_MAX_FILE_BYTES`, `SEMBLE_INDEX_WORKERS`, `SEMBLE_CACHE_LOCATION`,
   `SEMBLE_MODEL_NAME` are passed straight through to semble; see its docs.
 
@@ -84,7 +91,7 @@ directly. `<leader>sH` mirrors the help files into a directory this config owns:
         {plugin}/            # hardlinks of each plugin's doc/*
 <
 Files are hardlinked (copied if the filesystem differs), which keeps their
-mtimes: the daemon's staleness check then works unchanged. The version
+mtimes: the server's staleness check then works unchanged. The version
 directory means an nvim upgrade starts a fresh corpus instead of mixing
 versions. `:SembleHelpSync` re-links after installing or removing plugins; the
 help picker also syncs on open (~40ms for ~320 files).
@@ -98,7 +105,8 @@ search and follow-up jumps work as usual. `<C-y>` yanks the file:line,
 FILES                                                              *semble-files*
 
 lua/custom/semble/init.lua   Lua client: daemon lifecycle, picker, previewer.
-lua/custom/semble/daemon.py  JSON-lines daemon around a warm SembleIndex.
+lua/custom/semble/daemon.py  JSON-lines daemon: MCP client (streamable HTTP)
+                             onto the shared `semble --http` server.
 lua/custom/plugins/semble.lua setup() call plus a progress/TODO note.
 tests/semble_spec.lua        Headless spec: >
     nvim --headless -u init.lua -l tests/semble_spec.lua

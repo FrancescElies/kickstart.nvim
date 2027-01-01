@@ -8,41 +8,53 @@ require('custom.semble').setup()
 -- ============================================================
 --
 -- Architecture
---   lua/custom/semble/daemon.py  JSON-lines daemon (protocol 2): warm `SembleIndex`
---                                per (root, content), merged indexes for multi-root
---                                searches, search/related/refresh ops.
+--   lua/custom/semble/daemon.py  JSON-lines daemon (protocol 3): MCP client (streamable
+--                                HTTP) onto ONE shared `semble --http` server; spawns it
+--                                detached when its port is closed, reconnects if it dies;
+--                                search/related relay to the server's `search`/`find_related`
+--                                tools (content is a per-query parameter, multi-root via the
+--                                `repo` list, full chunks via max_snippet_lines=None).
 --   lua/custom/semble/init.lua   daemon lifecycle (uv.spawn), rpc + timeouts, live
 --                                telescope picker, chunk previewer, CLI fallback.
---   this file                    setup(): staleness on write, user commands.
+--   this file                    setup(): user commands.
 --   doc/semble.txt, :help semble user-facing docs (mappings, commands, config).
---   tests/semble_spec.lua        35 headless checks, `toolkit.nu test` runs them.
+--   tests/semble_spec.lua        headless checks, `toolkit.nu test` runs them.
 --
--- Why a daemon: one-shot `semble search` costs ~2.4s (interpreter + model load) per
--- call; a warm query is ~5-10ms, which is what makes live-as-you-type possible.
+-- Why a daemon + a shared server: one-shot `semble search` costs ~2.4s (interpreter +
+-- model load) per call; a warm query is milliseconds, which is what makes
+-- live-as-you-type possible. The warm index lives in ONE `semble --http` MCP server on
+-- localhost that every agent shares (pi's mcp.json points at http://localhost:8000/mcp),
+-- so nvim and pi search the same cached indexes instead of each building their own.
 --
 -- Done
 --   - live picker: prompt -> debounced (80ms) daemon query, sequence-guarded so a
 --     slow reply cannot overwrite newer results; empty prompt clears the list.
 --   - content modes: config.content default, `<C-b>` cycles code/docs/config/all,
---     `<C-d>` toggles docs, `:SembleSearch --content=docs`, all also honoured by the
---     CLI fallback.
---   - multi-repo: `--roots=a,b` or config.roots searches several repos as one corpus
---     via SembleIndex.merge; results carry root/rel_path/abs_path so labels resolve.
+--     `<C-d>` toggles docs, `:SembleSearch --content=docs`; each query passes `content`
+--     to the MCP server, which indexes that content type on demand. The CLI fallback
+--     honours it too. (The server's own startup default is `code`; it only matters for
+--     clients that do not pass `content`, e.g. bare pi queries.)
+--   - multi-repo: `--roots=a,b` or config.roots searches several repos as one corpus via
+--     the MCP `repo` list parameter; results carry root/rel_path/abs_path (the server's
+--     `repos` label map resolves them), so labels still work.
 --   - preview: renders the chunk (no file read), real file line numbers via a folded
 --     blank prefix, query words highlighted with Search; devicons in results.
 --   - actions: <CR>/<C-s>/<C-v>/<C-t> open, <C-o>/<C-q> quickfix (multi-select aware),
---     <C-y> yank path:line, <M-h> hop to related chunks, <C-r> reindex.
+--     <C-y> yank path:line, <M-h> hop to related chunks, <C-r> re-run the query.
 --   - resilience: per-request timeout (60s), daemon restart on crash, interpreter
---     candidates (semble shim shebang -> uv tool venv -> `uv run --with semble`),
---     protocol handshake (client 2 / daemon 2 -> loud error on mismatch), one-shot CLI
---     fallback coalesced to one process with newest-query-wins.
---   - staleness: BufWritePost marks dirty (fast path); the daemon also re-walks mtimes
---     at most once per second (~20ms), so git checkout / external agents are picked up
---     without a manual refresh (incremental reindex ~100-300ms).
+--     candidates probed for the `mcp` SDK (semble shim -> uv tool venv ->
+--     `uv run --with semble[mcp]`), protocol handshake (client 3 / daemon 3 -> loud
+--     error on mismatch), one-shot CLI fallback coalesced to one process with
+--     newest-query-wins. The daemon also re-spawns and reconnects if the shared server
+--     dies mid-session.
+--   - staleness: the shared server revalidates its own indexes against file mtimes on
+--     every query (cooldown: >= 3x the last build's duration), so git checkout / other
+--     agents are picked up without any client-side bookkeeping.
 --   - no orphans: the daemon exits on stdin EOF *and* when reparented, which covers a
---     SIGKILLed editor whose forked children still hold the stdin pipe.
---   - first-run feedback: one notification per root while its index builds.
---   - extra commands: :SembleResume, :SembleSavings, :SembleRestart, :SembleStop.
+--     SIGKILLed editor whose forked children still hold the stdin pipe. The shared
+--     server is detached (new session, stdio to devnull) and deliberately outlives both.
+--   - extra commands: :SembleResume, :SembleSavings, :SembleRestart, :SembleStop
+--     (:SembleStop only stops the daemon; the shared server keeps serving other agents).
 --   - nvim help corpus: semble skips `.txt`, so `<leader>sH` indexes a mirror this
 --     config owns ({stdpath cache}/semble-doc/{version}) holding hardlinks of
 --     $VIMRUNTIME/doc and every plugin's doc dir, plus a `.sembleignore` with
@@ -50,17 +62,30 @@ require('custom.semble').setup()
 --     cold index ~15s (0.12, 135 core + ~180 plugin files), warm queries ~7ms.
 --     `:SembleHelpSync` re-links after plugin changes.
 --
+-- Dropped / adapted for the MCP backend
+--   - client-side staleness machinery (BufWritePost dirty-marking, the `refresh` op,
+--     the 1s mtime walk) is gone: the MCP server revalidates itself, but only after a
+--     cooldown of >= 3x the last index build, so external edits can lag a few seconds
+--     longer than before. `<C-r>` now just re-runs the query.
+--   - `find_related` seeds from the index only: if the cursor sits on a file the server
+--     has not indexed, it errors cleanly instead of the old seed-a-window-from-disk
+--     fallback.
+--   - result rows no longer carry `language` (the MCP tool does not report it);
+--     filetype detection already worked off the path.
+--   - `progress_notify` is gone: spawning the daemon no longer builds an index, so
+--     there is nothing to announce; the first query per repo still builds server-side
+--     (covered by the 60s request timeout).
+--
+-- Shared-server wiring (outside this repo)
+--   ~/.pi/agent/mcp.json points `semble` at {"url": "http://localhost:8000/mcp"} and
+--   ~/.pi/agent/extensions/semble-mcp.ts restores that entry (and starts the server
+--   detached if the port is closed) on session start. nvim's config.host/config.port
+--   must match that URL; whoever connects first spawns the server, the rest reuse it.
+--
 -- Left
 --   - preview rendering has still never been seen in a real UI (telescope creates no
 --     preview window headless); the spec covers the data path, not the pixels.
 --   - daemon.py lives under lua/ and is located via debug.getinfo on the module path;
 --     that couples it to runtimepath layout.
---   - no CI: `toolkit.nu test` is manual, and it needs `semble` installed plus network
---     for the first model download.
---   - MCP is out of scope here and already handled for the pi agent:
---     ~/.pi/agent/mcp.json has `semble: uvx --from semble[mcp] semble` and
---     ~/.pi/agent/extensions/semble-mcp.ts restores that entry. `semble install
---     --agent pi --type mcp` would generate the same thing, so there is nothing to
---     wire from this config. Note that pi's MCP server and this daemon each keep
---     their own warm index (only the on-disk index is shared); if that ever matters,
---     `semble --http` on localhost is the supported way to share one warm server.
+--   - no CI: `toolkit.nu test` is manual, and the first run needs network for `uvx`
+--     resolution and the embedding-model download.

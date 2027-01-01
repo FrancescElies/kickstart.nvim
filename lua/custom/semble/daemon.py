@@ -1,47 +1,62 @@
 #!/usr/bin/env python3
-"""JSON-lines daemon around a warm semble index, for the Neovim integration.
+"""JSON-lines daemon relaying nvim queries to a shared semble MCP server.
 
 Protocol (one JSON object per line, both directions), versioned by PROTOCOL:
 
-    -> {"id": 1, "proto": 2, "op": "search", "root": "/abs/path", "query": "auth",
-        "top_k": 20, "content": "code", "auto_refresh": true}
-    -> {"id": 2, "proto": 2, "op": "search", "roots": ["/a", "/b"], "query": "..."}
-    -> {"id": 3, "proto": 2, "op": "related", "root": "/abs", "file": "src/a.py", "line": 42}
-    -> {"id": 4, "proto": 2, "op": "refresh", "root": "/abs/path", "content": "code"}
+    -> {"id": 1, "proto": 3, "op": "search", "root": "/abs/path", "query": "auth",
+        "top_k": 20, "content": "code"}
+    -> {"id": 2, "proto": 3, "op": "search", "roots": ["/a", "/b"], "query": "..."}
+    -> {"id": 3, "proto": 3, "op": "related", "root": "/abs", "file": "src/a.py", "line": 42}
     -> {"op": "shutdown"}
 
-    <- {"started": true, "proto": 2, "root": "...", "content": "code"}
-    <- {"ready": true, "proto": 2, "root": "...", "ms": 1234}
-    <- {"id": 1, "ok": true, "refreshed": false, "results": [
-          {"file_path", "abs_path", "root", "start_line", "end_line", "score",
-           "content", "language"}]}
+    <- {"started": true, "proto": 3, "root": "...", "content": "code"}
+    <- {"ready": true, "proto": 3, "root": "...", "content": "code"}
+    <- {"id": 1, "ok": true, "results": [
+          {"file_path", "abs_path", "root", "rel_path", "start_line", "end_line",
+           "score", "content"}]}
     <- {"id": 1, "ok": false, "error": "..."}
 
-Keeping the process alive avoids paying the ~2.4s CLI startup (interpreter +
-embedding model) on every query: a warm query takes ~5-10ms. The daemon exits
-when stdin reaches EOF or its parent dies, so a killed editor leaves no orphan behind.
+The backend is ONE `semble --http` streamable-HTTP MCP server on localhost that
+every agent shares (pi's MCP client points at the same URL), so a single warm
+index serves both nvim and other agents. On startup the daemon probes the port
+and, if nothing is listening, spawns the server DETACHED (it must survive nvim
+exit); a server that is already up is simply connected to. The daemon itself
+still exits when its editor dies (stdin EOF / reparenting), leaving the shared
+server running for everyone else.
+
+Content mode is a per-query tool parameter and the server indexes each requested
+content type on demand, so code/docs/config/all all work. The server revalidates
+its own indexes against file mtimes on every query (cooldown: at least 3x the
+last build's duration), so external edits are picked up without any client-side
+refresh; there is deliberately no `refresh` op anymore. The daemon itself only
+needs the stdlib plus the `mcp` SDK (it no longer imports semble): the index
+lives in the server process.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import threading
 import time
 import traceback
-from pathlib import Path
 
-PROTOCOL = 2
+PROTOCOL = 3
 CONTENT_TYPES = ("code", "docs", "config", "all")
 
-_indexes: dict[tuple[str, str], object] = {}
-_merged: dict[tuple[tuple[str, ...], str], tuple[object, dict[str, str]]] = {}
-# (root, content) -> monotonic time of the last mtime walk. A walk is ~20ms on a small
-# repo, so re-checking on every keystroke is wasteful; 1s is well below human latency
-# for external edits (git checkout, another agent writing a file).
-_last_check: dict[tuple[str, str], float] = {}
-_CHECK_INTERVAL_S = float(os.environ.get("SEMBLE_NVIM_CHECK_INTERVAL", "1.0"))
+# Host/port come from the client (argv); the defaults match pi's mcp.json entry.
+HOST = os.environ.get("SEMBLE_NVIM_HOST", "127.0.0.1")
+PORT = int(os.environ.get("SEMBLE_NVIM_PORT", "8000"))
+
+CALL_TIMEOUT_S = 300.0  # a first index build on a big repo is slow; nvim caps at 60s
+SERVER_START_TIMEOUT_S = 120.0  # a cold `uvx` resolution can take a while
+
+backend: "McpBackend | None" = None
 
 
 def emit(obj: dict) -> None:
@@ -60,6 +75,8 @@ def watch_parent(interval: float = 2.0) -> None:
     The main loop stops on stdin EOF, but a forked child of the editor (LSP server,
     picker job, ...) can hold the write end of our stdin pipe open, so EOF never
     arrives and the daemon would linger. Reparenting is the reliable signal.
+    Note this only retires the DAEMON; the shared HTTP server it spawned is
+    detached and keeps serving other agents.
     """
     original = os.getppid()
     while True:
@@ -68,126 +85,189 @@ def watch_parent(interval: float = 2.0) -> None:
             os._exit(0)
 
 
-def content_types(content: str):
-    from semble import ContentType
-
-    if content == "all":
-        return (ContentType.CODE, ContentType.DOCS, ContentType.CONFIG)
-    return ContentType(content)
-
-
-def load_index(root: str, content: str):
-    key = (root, content)
-    cached = _indexes.get(key)
-    if cached is not None:
-        return cached
-
-    from semble import SembleIndex
-
-    index = SembleIndex.from_path(root, content=content_types(content))
-    _indexes[key] = index
-    return index
-
-
-def load_merged(roots: list[str], content: str):
-    """Search several repos as one corpus; result paths are prefixed with the repo name."""
-    from semble import SembleIndex
-
-    key = (tuple(roots), content)
-    cached = _merged.get(key)
-    if cached is not None:
-        return cached
-
-    # merge() takes (source path, index) pairs and derives the label from the source
-    # basename, so pass the roots, not labels; `merged.sources` maps label -> source.
-    pairs = [(root, load_index(root, content)) for root in roots]
-    merged = SembleIndex.merge(pairs)
-    result = (merged, dict(merged.sources))
-    _merged[key] = result
-    return result
-
-
-def index_is_stale(index, root: str) -> bool:
-    """Cheap mtime walk: catches edits made outside the editor (git checkout, other
-    agents). `SembleIndex.from_path` incrementally reindexes from its manifest, so a
-    stale index costs ~100-300ms to refresh, not a full index build.
-
-    Returns True whenever the check cannot be trusted, so callers reload the index
-    rather than serve results that may be out of date.
-    """
+def port_open(timeout: float = 1.0) -> bool:
     try:
-        from semble.index.file_walker import walk_files
-        from semble.index.files import FileStatus, get_extensions, get_file_status
-
-        # private, but the only way to see what from_path indexed (mtime + chunk range)
-        manifest = getattr(index, "_manifest", None)
-        if not manifest:
+        with socket.create_connection((HOST, PORT), timeout):
             return True
+    except OSError:
+        return False
 
-        root_path = Path(root)
-        seen: set[str] = set()
-        for file_path in walk_files(root_path, get_extensions(index.content)):
-            stat = file_path.stat()
-            if get_file_status(file_path, stat) is not FileStatus.VALID:
-                continue
-            indexed_path = str(file_path.relative_to(root_path))
-            entry = manifest.get(indexed_path)
-            if entry is None or entry.mtime_ns != stat.st_mtime_ns:
-                return True
-            seen.add(indexed_path)
-        return seen != set(manifest)
-    except Exception:  # noqa: BLE001 - never let the staleness probe break a query
-        log(traceback.format_exc())
+
+def server_argv() -> list[str] | None:
+    """Command line that starts the shared HTTP server, preferred first.
+
+    The `mcp` extra is mandatory: `semble --http` imports the MCP SDK itself.
+    """
+    uvx = shutil.which("uvx")
+    if uvx:
+        return [uvx, "--from", "semble[mcp]", "semble", "--http", "--port", str(PORT)]
+    shim = shutil.which("semble")
+    if shim:
+        return [shim, "--http", "--port", str(PORT)]
+    return None
+
+
+def ensure_server(timeout: float = SERVER_START_TIMEOUT_S) -> bool:
+    """Make sure the shared server is listening: reuse a running one, else spawn it.
+
+    The spawn is detached (new session, all stdio to devnull) so the server
+    outlives this daemon and nvim; losing the port check afterwards surfaces as
+    a timeout, not a silent failure.
+    """
+    if port_open():
         return True
+    argv = server_argv()
+    if argv is None:
+        return False
+    log(f"starting shared server: {' '.join(argv)}")
+    subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        if port_open():
+            return True
+    return False
 
 
-def fresh_index(root: str, content: str):
-    """Index for `root`, reloaded when files changed behind our back."""
-    index = load_index(root, content)
-    key = (root, content)
-    now = time.monotonic()
-    if now - _last_check.get(key, 0.0) < _CHECK_INTERVAL_S:
-        return index, False
-    _last_check[key] = now
-    if index_is_stale(index, root):
-        _indexes.pop(key, None)
-        _merged.clear()
-        index = load_index(root, content)
-        return index, True
-    return index, False
+class McpBackend:
+    """One persistent MCP session over streamable HTTP, on a private event loop.
+
+    The session is kept warm across queries (no re-handshake per call). If the
+    server dies, the session is dropped and the next call reconnects; the caller
+    is responsible for making sure the server is listening again.
+    """
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.thread: threading.Thread | None = None
+        self._loop_ready = threading.Event()
+        self._session = None
+        self._streams = None
+
+    def start(self) -> None:
+        if self.thread is not None:
+            return
+        self.thread = threading.Thread(target=self._run, name="mcp-loop", daemon=True)
+        self.thread.start()
+        self._loop_ready.wait(10)
+        if self.loop is None:
+            raise RuntimeError("mcp event loop did not start")
+
+    def _run(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self._loop_ready.set()
+        self.loop.run_forever()
+
+    async def _ensure_session(self):
+        if self._session is not None:
+            return self._session
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        # streamable_http_client yields (read_stream, write_stream) in this SDK version
+        streams = streamable_http_client(self.url)
+        read, write = await streams.__aenter__()
+        session = ClientSession(read, write)
+        await session.__aenter__()
+        await session.initialize()
+        self._streams, self._session = streams, session
+        return session
+
+    async def _drop_session(self) -> None:
+        session, streams = self._session, self._streams
+        self._session = self._streams = None
+        for obj in (session, streams):
+            if obj is None:
+                continue
+            try:
+                await obj.__aexit__(None, None, None)
+            except BaseException:  # noqa: BLE001 - a broken session must not wedge the loop
+                pass
+
+    def connect(self):
+        """Open (or reuse) the session; raises if the server cannot be reached."""
+        if self.loop is None:
+            raise RuntimeError("backend not started")
+        return asyncio.run_coroutine_threadsafe(self._ensure_session(), self.loop).result(60)
+
+    def call(self, tool: str, arguments: dict):
+        if self.loop is None:
+            raise RuntimeError("backend not started")
+
+        async def _call():
+            try:
+                session = await self._ensure_session()
+            except BaseException:
+                await self._drop_session()
+                raise
+            try:
+                return await session.call_tool(tool, arguments)
+            except BaseException:
+                await self._drop_session()
+                raise
+
+        future = asyncio.run_coroutine_threadsafe(_call(), self.loop)
+        try:
+            return future.result(CALL_TIMEOUT_S)
+        except TimeoutError:
+            future.cancel()
+            raise
 
 
-def split_path(file_path: str, root: str, sources: dict[str, str] | None):
-    """Return (repo root, repo-relative path, absolute path) for a chunk path."""
-    if sources:
-        label, _, rest = file_path.partition("/")
-        if label in sources:
-            repo = sources[label]
-            return repo, rest, os.path.join(repo, rest)
-        # merged indexes expose unprefixed paths only when a repo has no label match
-        for repo in sources.values():
-            candidate = os.path.join(repo, file_path)
-            if os.path.exists(candidate):
-                return repo, file_path, candidate
-    return root, file_path, os.path.join(root, file_path)
+def mcp_tool(tool: str, arguments: dict) -> dict:
+    """Call one tool and return its parsed JSON payload, retrying once after a
+    server restart. Plain-text server errors (bad repo, index failure) raise."""
+
+    def once():
+        result = backend.call(tool, arguments)
+        text = "".join(block.text for block in result.content if getattr(block, "text", None))
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            raise RuntimeError(text.strip() or f"semble returned no payload for {tool}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"unexpected {tool} payload: {text[:200]}")
+        return data
+
+    try:
+        return once()
+    except Exception:
+        log("mcp call failed, re-establishing the server: " + traceback.format_exc())
+        if not ensure_server(60):
+            raise RuntimeError(f"semble HTTP server on {HOST}:{PORT} is not reachable")
+        return once()
 
 
-def serialize(results, root: str, sources: dict[str, str] | None = None) -> list[dict]:
+def serialize(results: list[dict], primary: str, repos: dict[str, str] | None) -> list[dict]:
+    """Map MCP result rows onto the shape init.lua expects. Multi-repo payloads
+    prefix file_path with the repo basename and carry a `repos` label -> path map;
+    single-repo payloads are unprefixed."""
     out = []
-    for result in results:
-        chunk = result.chunk
-        repo, rel, absolute = split_path(chunk.file_path, root, sources)
+    for item in results:
+        file_path = item["file_path"]
+        repo, rel = primary, file_path
+        if repos:
+            label, _, rest = file_path.partition("/")
+            if label in repos:
+                repo, rel = repos[label], rest
         out.append(
             {
-                "file_path": chunk.file_path,
-                "abs_path": absolute,
+                "file_path": file_path,
+                "abs_path": os.path.join(repo, rel),
                 "root": repo,
                 "rel_path": rel,
-                "start_line": chunk.start_line,
-                "end_line": chunk.end_line,
-                "score": float(result.score),
-                "content": chunk.content,
-                "language": chunk.language,
+                "start_line": item["start_line"],
+                "end_line": item["end_line"],
+                "score": float(item["score"]),
+                "content": item.get("content") or "",
             }
         )
     return out
@@ -203,35 +283,43 @@ def resolve_rel(root: str, path: str) -> str:
     return path
 
 
-def seed_chunk(index, root: str, path: str, line: int):
-    """Chunk to use as the `find_related` seed: the indexed chunk at the cursor,
-    else the nearest chunk in that file, else a window read from disk."""
-    from semble.types import Chunk
+def do_search(roots: list[str], query: str, content: str, top_k: int) -> dict:
+    arguments = {
+        "query": query,
+        "repo": roots if len(roots) > 1 else roots[0],
+        "top_k": top_k,
+        "content": content,
+        # None = full chunk; the picker preview renders it verbatim
+        "max_snippet_lines": None,
+    }
+    data = mcp_tool("search", arguments)
+    error = data.get("error")
+    if error == "No results found.":
+        return {"ok": True, "results": []}
+    if error:
+        raise RuntimeError(error)
+    return {"ok": True, "results": serialize(data.get("results") or [], roots[0], data.get("repos"))}
 
+
+def do_related(root: str, path: str, line: int, content: str, top_k: int) -> dict:
     rel = resolve_rel(root, path)
-    candidates = [c for c in index.chunks if c.file_path == rel]
-    if candidates:
-        for chunk in candidates:
-            if chunk.start_line <= line <= chunk.end_line:
-                return chunk
-        candidates.sort(key=lambda c: abs(c.start_line - line))
-        return candidates[0]
-
-    full = os.path.join(root, rel)
-    try:
-        with open(full, encoding="utf-8", errors="ignore") as handle:
-            lines = handle.read().splitlines()
-    except OSError:
-        return None
-
-    start = max(1, line - 20)
-    end = min(len(lines) or 1, line + 20)
-    content = "\n".join(lines[start - 1 : end])
-    if not content.strip():
-        return None
-    return Chunk(
-        content=content, file_path=rel, start_line=start, end_line=end, language=None
-    )
+    if rel == ".." or rel.startswith("../"):
+        raise RuntimeError(f"{path} is outside {root}")
+    arguments = {
+        "file_path": rel,
+        "line": line,
+        "repo": root,
+        "top_k": top_k,
+        "content": content,
+        "max_snippet_lines": None,
+    }
+    data = mcp_tool("find_related", arguments)
+    error = data.get("error")
+    if error and error.startswith("No related chunks"):
+        return {"ok": True, "results": []}
+    if error:
+        raise RuntimeError(error)
+    return {"ok": True, "results": serialize(data.get("results") or [], root, data.get("repos"))}
 
 
 def handle(request: dict) -> dict:
@@ -242,76 +330,28 @@ def handle(request: dict) -> dict:
     content = request.get("content") or "code"
     if content not in CONTENT_TYPES:
         content = "code"
-
-    if op == "refresh":
-        for r in roots:
-            _indexes.pop((r, content), None)
-            _last_check.pop((r, content), None)
-            load_index(r, content)
-        _merged.clear()
-        return {"ok": True, "results": []}
-
-    auto_refresh = request.get("auto_refresh", True)
     top_k = int(request.get("top_k") or 20)
-
-    if len(roots) > 1:
-        index, sources = load_merged(roots, content)
-        refreshed = False
-        if auto_refresh:
-            for r in roots:
-                key = (r, content)
-                now = time.monotonic()
-                if now - _last_check.get(key, 0.0) < _CHECK_INTERVAL_S:
-                    continue
-                _last_check[key] = now
-                if index_is_stale(_indexes[(r, content)], r):
-                    _indexes.pop(key, None)
-                    refreshed = True
-            if refreshed:
-                _merged.clear()
-                index, sources = load_merged(roots, content)
-        if op == "search":
-            query = (request.get("query") or "").strip()
-            if not query:
-                return {"ok": True, "results": []}
-            return {
-                "ok": True,
-                "refreshed": refreshed,
-                "results": serialize(index.search(query, top_k=top_k), root, sources),
-            }
-        return {"ok": False, "error": f"unsupported op for several roots: {op!r}"}
-
-    if auto_refresh:
-        index, refreshed = fresh_index(root, content)
-    else:
-        index, refreshed = load_index(root, content), False
 
     if op == "search":
         query = (request.get("query") or "").strip()
         if not query:
             return {"ok": True, "results": []}
-        return {
-            "ok": True,
-            "refreshed": refreshed,
-            "results": serialize(index.search(query, top_k=top_k), root),
-        }
+        return do_search(roots, query, content, top_k)
 
     if op == "related":
-        seed = seed_chunk(
-            index, root, request.get("file") or "", int(request.get("line") or 1)
-        )
-        if seed is None:
-            return {"ok": False, "error": "nothing to use as a seed at that location"}
-        return {
-            "ok": True,
-            "refreshed": refreshed,
-            "results": serialize(index.find_related(seed, top_k=top_k), root),
-        }
+        return do_related(root, request.get("file") or "", int(request.get("line") or 1), content, top_k)
 
     return {"ok": False, "error": f"unknown op: {op!r}"}
 
 
 def main() -> None:
+    global HOST, PORT, backend
+
+    if len(sys.argv) > 3 and sys.argv[3]:
+        HOST = sys.argv[3]
+    if len(sys.argv) > 4 and sys.argv[4]:
+        PORT = int(sys.argv[4])
+
     threading.Thread(target=watch_parent, name="watch-parent", daemon=True).start()
 
     root = (
@@ -321,15 +361,20 @@ def main() -> None:
     )
     content = sys.argv[2] if len(sys.argv) > 2 else "code"
 
-    # Ack immediately so the client can tell "spawned" from "cannot spawn"; the index
-    # build below blocks, and the client shows a progress notification meanwhile.
+    # Ack immediately so the client can tell "spawned" from "cannot spawn"; the
+    # server startup + session handshake below blocks until the backend is usable.
     if root:
         emit({"started": True, "proto": PROTOCOL, "root": root, "content": content})
         started = time.time()
         try:
-            load_index(root, content)
+            import mcp  # noqa: F401 - fail loudly if this interpreter lacks the SDK
+            if not ensure_server():
+                raise RuntimeError(f"could not start the semble HTTP server on {HOST}:{PORT}")
+            backend = McpBackend(f"http://{HOST}:{PORT}/mcp")
+            backend.start()
+            backend.connect()
         except Exception as exc:  # noqa: BLE001 - report to the client, keep serving
-            log("preload failed: " + repr(exc))
+            log("startup failed: " + repr(exc))
             emit({"ready": False, "proto": PROTOCOL, "root": root, "error": repr(exc)})
         else:
             emit(

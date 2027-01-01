@@ -4,7 +4,9 @@
 --
 -- Exits non-zero on the first failure. Covers the daemon protocol end to end (both
 -- through the Lua API and directly), staleness, content modes, multi-root search,
--- related search, the picker, and the quickfix action.
+-- related search, the picker, and the quickfix action. The daemon relays to the
+-- shared `semble --http` MCP server (config.host/config.port); the spec reuses
+-- whatever server is already listening on that port and spawns it if none is up.
 local failures = 0
 local checks = 0
 
@@ -50,7 +52,7 @@ write_file(vim.fs.joinpath(root, 'README.md'), {
 
 local semble = require 'custom.semble'
 check('module loads', type(semble) == 'table')
-semble.setup { progress_notify = false }
+semble.setup {}
 
 -- ---------------------------------------------------------------- daemon search
 local t0 = vim.uv.hrtime()
@@ -58,7 +60,7 @@ local cold = { done = false, err = nil, results = {} }
 semble.search('create an invoice for a customer', { root = root, top_k = 5 }, function(err, results)
   cold.err, cold.results, cold.done = err, results or {}, true
 end)
-check('cold search completes', wait(function() return cold.done end), 'timeout')
+check('cold search completes', wait(function() return cold.done end, 120000), 'timeout')
 check('cold search returned results', #cold.results > 0, cold.err)
 check('cold search hit the right file', cold.results[1] and cold.results[1].rel_path == 'invoice.lua', cold.results[1] and cold.results[1].rel_path)
 check('results carry an absolute path', cold.results[1] and vim.fn.filereadable(cold.results[1].abs_path) == 1)
@@ -74,20 +76,32 @@ local warm_ms = (vim.uv.hrtime() - t0) / 1e6
 check('warm search is fast', warm_ms < 400, ('%.1f ms (cold %.1f ms)'):format(warm_ms, cold_ms))
 
 -- ------------------------------------------------------------- external staleness
+-- the shared server revalidates its own indexes against mtimes, but only after a
+-- cooldown (>= 3x the last build's duration), so poll until the edit is visible.
 write_file(vim.fs.joinpath(root, 'refund.lua'), {
   '-- refund endpoint: reverse a charge for a customer',
   'return function refund(charge) return charge end',
 })
-vim.wait(1100, function() return false end, 50) -- the daemon throttles its mtime walk to 1s
-local stale = { done = false, results = {} }
-semble.search('refund endpoint reversing a charge', { root = root, top_k = 3 }, function(err, results)
-  stale.err, stale.results, stale.done = err, results or {}, true
-end)
-check('post-write search completes', wait(function() return stale.done end), 'timeout')
+local stale_hit, stale_err = false, nil
+local deadline = vim.uv.hrtime() + 90e9
+while not stale_hit and vim.uv.hrtime() < deadline do
+  local q = { done = false, err = nil, results = {} }
+  semble.search('refund endpoint reversing a charge', { root = root, top_k = 3 }, function(err, results)
+    q.err, q.results, q.done = err, results or {}, true
+  end)
+  if not wait(function() return q.done end, 60000) then
+    break
+  end
+  stale_err = q.err
+  stale_hit = q.results[1] and q.results[1].rel_path == 'refund.lua'
+  if not stale_hit then
+    vim.wait(1000, function() return false end, 50) -- cooldown has not elapsed yet
+  end
+end
 check(
   'external file is picked up without <C-r>',
-  stale.results[1] and stale.results[1].rel_path == 'refund.lua',
-  stale.results[1] and stale.results[1].rel_path
+  stale_hit,
+  stale_err or 'not visible within the server cooldown'
 )
 
 -- ------------------------------------------------------------------ content modes
@@ -119,7 +133,13 @@ semble.related({ root = root, file = vim.fs.joinpath(root, 'invoice.lua'), line 
   related.err, related.results, related.done = err, results or {}, true
 end)
 check('related search completes', wait(function() return related.done end), 'timeout')
-check('related search excludes the seed', related.results[1] and related.results[1].rel_path ~= 'invoice.lua', related.results[1] and related.results[1].rel_path)
+-- find_related seeds from the server index only; an empty result is acceptable for a
+-- tiny repo, but nothing may come back pointing at the seed itself.
+check(
+  'related search excludes the seed',
+  not related.err and (not related.results[1] or related.results[1].rel_path ~= 'invoice.lua'),
+  related.err or (related.results[1] and related.results[1].rel_path)
+)
 
 -- ---------------------------------------------------------------- picker + keys
 semble.picker { roots = { root } }
